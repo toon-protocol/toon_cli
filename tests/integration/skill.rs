@@ -83,6 +83,27 @@ fn named_commands(text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Whether `text` has an odd number of backticks outside its fenced code blocks.
+/// `named_commands` pairs backticks by position, so an odd count means one span is
+/// not a span at all and every command named after it is read wrong. A fence is a
+/// line starting with three backticks or three tildes; backticks inside a fence
+/// never pair with the ones outside it.
+fn has_unbalanced_backtick(text: &str) -> bool {
+    let mut in_fence = false;
+    let mut backticks = 0usize;
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            backticks += line.matches('`').count();
+        }
+    }
+    backticks % 2 == 1
+}
+
 #[test]
 fn every_command_the_skill_names_exists_in_the_binary() {
     let machine = Machine::new();
@@ -141,6 +162,38 @@ fn every_command_the_skill_names_exists_in_the_binary() {
                     .any(|word| word == flag),
                 "`toon {}` has no {flag}",
                 path.join(" ")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stray_backtick_is_reported_as_unbalanced() {
+    assert!(has_unbalanced_backtick("a lone ` backtick"));
+    assert!(has_unbalanced_backtick(
+        "The `toon binary is here, then `toon foo` later."
+    ));
+    assert!(!has_unbalanced_backtick(
+        "Run `toon up` to start, then `toon down` to stop."
+    ));
+    assert!(!has_unbalanced_backtick("no backticks at all"));
+    // Backticks inside a fenced code block do not pair with the ones outside it.
+    assert!(!has_unbalanced_backtick(
+        "One `span` outside.\n```\na ` lone backtick inside the fence\n```\n"
+    ));
+}
+
+#[test]
+fn no_vendored_skill_file_has_an_unbalanced_backtick() {
+    for (_, file) in shipped_skills() {
+        let dir = file.parent().unwrap().to_owned();
+        for relative in skill_files(&dir) {
+            let path = dir.join(&relative);
+            let text = fs::read_to_string(&path).expect("read a skill");
+            assert!(
+                !has_unbalanced_backtick(&text),
+                "{}: unbalanced backtick",
+                path.display()
             );
         }
     }
