@@ -228,7 +228,7 @@ fn route_list_needs_the_agent_node_to_be_running() {
 
 /// An app at a URL that records each request it receives, head and body, as the bytes that
 /// arrived, and answers 201.
-fn app() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+pub(crate) fn app() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/inbox", listener.local_addr().unwrap());
@@ -237,24 +237,26 @@ fn app() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
+            let mut buffer = vec![0u8; 1 << 16];
+            // Where the request ends, once its head has arrived and stated the body's length.
+            let mut end: Option<usize> = None;
             loop {
                 let read = stream.read(&mut buffer).unwrap_or(0);
                 request.extend_from_slice(&buffer[..read]);
-                let text = String::from_utf8_lossy(&request).into_owned();
-                let complete = text.split_once("\r\n\r\n").is_some_and(|(head, _)| {
-                    let body_len = request.len() - head.len() - 4;
-                    let wanted = head
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .and_then(|n| n.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    body_len >= wanted
-                });
-                if read == 0 || complete {
+                if end.is_none() {
+                    if let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let wanted = String::from_utf8_lossy(&request[..head])
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|n| n.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        end = Some(head + 4 + wanted);
+                    }
+                }
+                if read == 0 || end.is_some_and(|end| request.len() >= end) {
                     break;
                 }
             }

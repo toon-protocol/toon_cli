@@ -1616,10 +1616,24 @@ fn stated_cost_sentence(code: &str, cost: u128, flag: &str, probe: bool) -> Stri
 /// only when the packet did not decode, before it originates anything.
 const NOTHING_SENT_400: &str = " Nothing was sent or paid.";
 
+/// What a refusal with 413 says. The connector reads a packet up to its request limit before
+/// it decodes it, so a packet over the limit is refused whole: nothing is originated. An
+/// agent node's connector reads at the connector's default, which is the figure stated.
+fn too_large() -> String {
+    format!(
+        "The packet is too large to send: the connector refused it with 413 Payload Too Large. \
+         One packet carries about 2 MiB ({} bytes) in all: the body and a few hundred bytes \
+         around it. Nothing was sent or paid. Send a smaller body, or split it across several \
+         sends if the app takes it in parts.",
+        connector_domain::RequestLimit::DEFAULT.bytes()
+    )
+}
+
 /// Whether the connector's `send` failed before any packet was originated: the operator
 /// key could not be read, the identity to seal to could not be fetched, the packet could not
 /// be sealed, the operator surface could not be dialed, or the write was refused with 401 (its
-/// signature), 400 (a packet that did not decode) or a 403 naming the key's scope, expiry or
+/// signature), 400 (a packet that did not decode), 413 (a packet over the request limit, which
+/// is not read) or a 403 naming the key's scope, expiry or
 /// limit (ADR 0078 decision 9). The connector counts a wait that ran out while dialing as
 /// unanswered, so a failed dial wrote nothing. Any other refusal and anything after the write
 /// may follow a packet that left, so none of them is here.
@@ -1631,7 +1645,7 @@ fn refused_before_origin(error: &connector_cli::SendError) -> bool {
         SendError::Transport {
             refusal: Some(refusal),
             ..
-        } => matches!(refusal.status, 400 | 401) || refusal.reason.is_some(),
+        } => matches!(refusal.status, 400 | 401 | 413) || refusal.reason.is_some(),
         SendError::AnswerLost { .. } | SendError::Undecodable(_) | SendError::NotFulfilled(_) => {
             false
         }
@@ -1651,6 +1665,7 @@ fn send_failure(error: connector_cli::SendError) -> Error {
         _ => ErrorCode::SendFailed,
     };
     let message = match refusal {
+        Some(refusal) if refusal.status == 413 => too_large(),
         Some(refusal) => {
             let status = reqwest::StatusCode::from_u16(refusal.status)
                 .map_or_else(|_| refusal.status.to_string(), |status| status.to_string());
@@ -2879,6 +2894,7 @@ mod tests {
             },
             refused(401, None),
             refused(400, None),
+            refused(413, None),
             refused(403, Some(RefusalReason::Scope)),
             refused(403, Some(RefusalReason::Expiry)),
             refused(403, Some(RefusalReason::SpendingLimit)),
@@ -2893,6 +2909,15 @@ mod tests {
         assert_eq!(
             failure.message,
             "The connector refused the write with 400 Bad Request: nope Nothing was sent or paid."
+        );
+        assert_eq!(failure.code, ErrorCode::SendFailed);
+        let failure = send_failure(refused(413, None));
+        assert_eq!(
+            failure.message,
+            "The packet is too large to send: the connector refused it with 413 Payload Too \
+             Large. One packet carries about 2 MiB (2097152 bytes) in all: the body and a few \
+             hundred bytes around it. Nothing was sent or paid. Send a smaller body, or split it \
+             across several sends if the app takes it in parts."
         );
         assert_eq!(failure.code, ErrorCode::SendFailed);
         assert_eq!(

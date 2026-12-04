@@ -414,8 +414,8 @@ the connector or that the other side refused. A peering the connector refused be
 connectors settle on more than one chain and no `--chain` named one (`peer_failed`, before any
 channel is opened) is not counted either, for `peer add`, `join` and `create --deposit`. A
 packet that was never sent is not counted either: the operator key or the `--body` file of `toon send` could not be read, the identity
-of the connector to seal to could not be fetched or has no usable public key, the packet could not be sealed, or the
-connector's `send` refused its arguments. These still fail with `send_failed`. Any other
+of the connector to seal to could not be fetched or has no usable public key, the packet could not be sealed, the
+connector's `send` refused its arguments, or the packet was over the 2 MiB one packet carries (the message states the limit). These still fail with `send_failed`. Any other
 failure may have paid, and stays counted, including a refusal from the operator surface and
 an answer that was not understood. A packet the connector did not answer within the wait,
 which is longer than the packet's 30-second expiry so that the connector's own reject is
