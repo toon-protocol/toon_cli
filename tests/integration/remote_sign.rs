@@ -69,7 +69,7 @@ impl Node {
                     .env("TOON_AGENT_KEY", key);
             });
             if run.exit_code != 1
-                || !run.stdout.contains("did not answer")
+                || !(run.stdout.contains("did not answer") || run.stderr.contains("did not answer"))
                 || Instant::now() > deadline
             {
                 return run;
@@ -252,6 +252,72 @@ fn a_signed_event_is_printed_and_no_packet_is_sent() {
     assert_eq!(text.exit_code, 0, "{}{}", text.stdout, text.stderr);
     let printed: Value = serde_json::from_str(text.stdout.trim()).expect("the event alone");
     assert!(verifies(&printed));
+}
+
+#[test]
+fn a_part_of_a_file_at_the_documented_maximum_is_signed_from_a_tags_file() {
+    let chain = FakeChain::start();
+    let node = node_on(&chain);
+    let key = node.create(&["--scope", "sign"]);
+    // The most the guide says one part may be: 2,000,000 characters as base64.
+    let (file, tags) = support::chunk_tags_file(&node.machine, 1_500_000);
+
+    let signed = node.agent(
+        &key,
+        &[
+            "event",
+            "sign",
+            "--kind",
+            "5094",
+            "--tags-file",
+            file.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(signed.exit_code, 0, "{}", signed.stderr);
+    let event: Value = serde_json::from_str(signed.stdout.trim()).expect("the event alone");
+    assert_eq!(event["pubkey"], node.identity());
+    assert_eq!(event["tags"], tags);
+    assert!(verifies(&event), "the signature does not verify");
+    // It is a `toon send --body` as it stands: under the 2 MiB one packet carries.
+    assert!(signed.stdout.len() < 2040 * 1024, "{}", signed.stdout.len());
+}
+
+#[test]
+fn tags_too_large_for_one_order_are_refused_and_the_error_states_the_limit() {
+    let chain = FakeChain::start();
+    let node = node_on(&chain);
+    let key = node.create(&["--scope", "sign"]);
+    let (file, tags) = support::chunk_tags_file(&node.machine, 1_600_000);
+    let order = json!({ "kind": 5094, "content": "", "tags": tags })
+        .to_string()
+        .len();
+
+    let run = node.agent(
+        &key,
+        &[
+            "event",
+            "sign",
+            "--kind",
+            "5094",
+            "--tags-file",
+            file.to_str().unwrap(),
+            "--json",
+        ],
+    );
+
+    let error = run.json()["error"].clone();
+    assert_eq!(error["code"], "usage", "{error}");
+    assert_eq!(
+        error["message"],
+        format!(
+            "The order is too large for the supervisor: it is {order} bytes, and the supervisor \
+             reads an order of up to 2 MiB (2097152 bytes). Nothing was signed, sent or paid. \
+             Give less in one command: shorter content or tags. A part of a file carried as \
+             base64 in a tag fits at up to 1,500,000 bytes of the file."
+        )
+    );
+    assert_eq!(run.exit_code, 2);
 }
 
 #[test]

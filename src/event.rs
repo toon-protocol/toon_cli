@@ -87,8 +87,14 @@ pub fn sign(
 
 /// Tags are a JSON array of arrays of strings.
 pub fn parse_tags(tags: &str) -> Result<Value, Error> {
+    parse_tags_of("--tags", "must be", tags)
+}
+
+/// [`parse_tags`], an error naming `given` as where the tags came from. A JSON error says
+/// where the text stops being JSON and never repeats any of it.
+fn parse_tags_of(given: &str, must: &str, tags: &str) -> Result<Value, Error> {
     let value: Value = serde_json::from_str(tags)
-        .map_err(|error| usage(format!("--tags is not JSON: {error}.")))?;
+        .map_err(|error| usage(format!("{given} is not JSON: {error}.")))?;
     let well_formed = value.as_array().is_some_and(|tags| {
         tags.iter().all(|tag| {
             tag.as_array()
@@ -98,9 +104,9 @@ pub fn parse_tags(tags: &str) -> Result<Value, Error> {
     if well_formed {
         Ok(value)
     } else {
-        Err(usage(
-            "--tags must be a JSON array of non-empty arrays of strings, like [[\"t\",\"toon\"]].",
-        ))
+        Err(usage(format!(
+            "{given} {must} a JSON array of non-empty arrays of strings, like [[\"t\",\"toon\"]]."
+        )))
     }
 }
 
@@ -764,6 +770,19 @@ pub fn verify(event: &Value) -> Result<(), String> {
         .map_err(|_| "the event's signature does not verify".to_owned())
 }
 
+/// The tags JSON a command was given: what `--tags-file` holds, else `--tags`. What a file
+/// holds is checked here, where an error can name the file.
+pub fn tags_given(tags: String, file: Option<&Path>) -> Result<String, Error> {
+    let Some(file) = file else {
+        return Ok(tags);
+    };
+    let given = format!("The --tags-file {}", file.display());
+    let tags = std::fs::read_to_string(file)
+        .map_err(|error| usage(format!("{given} could not be read: {error}.")))?;
+    parse_tags_of(&given, "must hold", &tags)?;
+    Ok(tags)
+}
+
 /// `toon event`.
 pub fn run(command: EventCommand) -> Result<Report, Error> {
     match command {
@@ -771,6 +790,7 @@ pub fn run(command: EventCommand) -> Result<Report, Error> {
             kind,
             content,
             tags,
+            tags_file,
             amount,
             relay: Some(relay),
             yes,
@@ -779,7 +799,7 @@ pub fn run(command: EventCommand) -> Result<Report, Error> {
             &relay,
             kind,
             &content,
-            &tags,
+            &tags_given(tags, tags_file.as_deref())?,
             amount,
             yes,
         ),
@@ -787,6 +807,7 @@ pub fn run(command: EventCommand) -> Result<Report, Error> {
             kind,
             content,
             tags,
+            tags_file,
             amount,
             relay: None,
             yes: _,
@@ -794,14 +815,20 @@ pub fn run(command: EventCommand) -> Result<Report, Error> {
             &home::resolve()?,
             kind,
             &content,
-            &tags,
+            &tags_given(tags, tags_file.as_deref())?,
             amount.unwrap_or(0),
         ),
         EventCommand::Sign {
             kind,
             content,
             tags,
-        } => print_signed(&home::resolve()?, kind, &content, &tags),
+            tags_file,
+        } => print_signed(
+            &home::resolve()?,
+            kind,
+            &content,
+            &tags_given(tags, tags_file.as_deref())?,
+        ),
         EventCommand::Query {
             relay,
             filter,

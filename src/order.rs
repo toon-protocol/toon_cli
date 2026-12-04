@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -43,6 +44,10 @@ const ORDERS: [(&str, &str); 9] = [
 
 /// The components a signature covers: exactly these, as a connector's write signature does.
 const COVERED: [&str; 3] = ["@method", "@path", "content-digest"];
+
+/// The most bytes of an order the supervisor reads: 2 MiB, which holds a signed event of one
+/// packet's size. A larger order is answered 413 before it is read.
+pub const LIMIT: usize = 2 * 1024 * 1024;
 
 /// How often the listener looks at the record for an address it has not bound yet.
 const WATCH_EVERY: Duration = Duration::from_millis(250);
@@ -445,6 +450,7 @@ pub fn serve(
                 }
             },
         );
+        let router = router.layer(DefaultBodyLimit::max(LIMIT));
         runtime.block_on(async move {
             if let Ok(server) = axum::Server::from_tcp(listener) {
                 let _ = server.serve(router.into_make_service()).await;

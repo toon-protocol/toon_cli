@@ -577,7 +577,8 @@ pub struct SendArgs {
     #[arg(long = "header", value_name = "NAME: VALUE")]
     pub header: Vec<String>,
     /// A file whose bytes are sent unchanged as the request's body, as `application/json`
-    /// unless a `content-type` header is given
+    /// unless a `content-type` header is given. One packet carries about 2 MiB, body
+    /// included: keep the file under 2,000 KiB, and send a larger one in parts
     #[arg(long)]
     pub body: Option<std::path::PathBuf>,
     /// Confirm that this command moves money: without it nothing is sent
@@ -610,7 +611,8 @@ pub struct ProbeArgs {
     #[arg(long = "header", value_name = "NAME: VALUE")]
     pub header: Vec<String>,
     /// A file whose bytes are sent unchanged as the request's body, as `application/json`
-    /// unless a `content-type` header is given
+    /// unless a `content-type` header is given. One packet carries about 2 MiB, body
+    /// included: keep the file under 2,000 KiB, and send a larger one in parts
     #[arg(long)]
     pub body: Option<std::path::PathBuf>,
     /// Confirm that a probe with an amount moves money: without it nothing is sent
@@ -703,6 +705,10 @@ pub enum EventCommand {
         /// The event's tags, as a JSON array of arrays of strings
         #[arg(long, default_value = "[]")]
         tags: String,
+        /// A file holding the event's tags, as the same JSON: for tags too long for a command
+        /// line, which holds about 128 KiB in one argument
+        #[arg(long, value_name = "FILE", conflicts_with = "tags")]
+        tags_file: Option<std::path::PathBuf>,
         /// What the write is paid, in the token's base units. To the agent node's own relay
         /// it defaults to 0. With `--relay` it defaults to the relay's price, and is exactly
         /// what is sent: state it when a connector between you and the relay charges to
@@ -728,6 +734,10 @@ pub enum EventCommand {
         /// The event's tags, as a JSON array of arrays of strings
         #[arg(long, default_value = "[]")]
         tags: String,
+        /// A file holding the event's tags, as the same JSON: for tags too long for a command
+        /// line, which holds about 128 KiB in one argument
+        #[arg(long, value_name = "FILE", conflicts_with = "tags")]
+        tags_file: Option<std::path::PathBuf>,
     },
     /// Read the stored events of a relay that match a filter
     Query {

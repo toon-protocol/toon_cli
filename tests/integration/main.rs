@@ -7,6 +7,7 @@ mod addresses;
 mod agent_key;
 mod asset_code;
 mod backup;
+mod body_size;
 mod change;
 mod channel;
 mod compute;

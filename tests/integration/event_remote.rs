@@ -161,6 +161,50 @@ fn an_event_is_published_to_a_relay_behind_another_agent_node_and_read_back() {
 }
 
 #[test]
+fn an_event_too_large_for_one_packet_is_refused_unpaid_in_words_that_fit_an_event() {
+    let chain = AnvilChain::start();
+    let near = node_on(&chain);
+    let far = node_on(&chain);
+    let relay = information_document(&far);
+    peer_and_route(&near, &far);
+    // 1,600,000 bytes of a file as base64: an event past the 2 MiB one packet carries.
+    let (tags_file, _) = support::chunk_tags_file(&near.machine, 1_600_000);
+
+    let run = near.toon(&[
+        "event",
+        "publish",
+        "--relay",
+        &relay,
+        "--kind",
+        "5094",
+        "--tags-file",
+        tags_file.to_str().unwrap(),
+        "--yes",
+        "--json",
+    ]);
+
+    let error = run.json()["error"].clone();
+    assert_eq!(error["code"], "send_failed", "{error}");
+    assert_eq!(
+        error["message"],
+        "The packet is too large to send: the connector refused it with 413 Payload Too Large. \
+         One packet carries about 2 MiB (2097152 bytes) in all: what it carries and a few hundred \
+         bytes around it. Nothing was sent or paid. Send less in one packet, or split it across \
+         several sends if what receives it takes it in parts."
+    );
+    assert_eq!(run.exit_code, 1);
+    let query = near.machine.toon(&[
+        "event",
+        "query",
+        &far.relay_url(),
+        "--filter",
+        "{}",
+        "--json",
+    ]);
+    assert_eq!(query.json()["events"], json!([]));
+}
+
+#[test]
 fn the_price_is_shown_and_nothing_is_paid_without_yes() {
     let chain = AnvilChain::start();
     let near = node_on(&chain);
