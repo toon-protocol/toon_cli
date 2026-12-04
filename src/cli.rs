@@ -577,7 +577,8 @@ pub struct SendArgs {
     #[arg(long = "header", value_name = "NAME: VALUE")]
     pub header: Vec<String>,
     /// A file whose bytes are sent unchanged as the request's body, as `application/json`
-    /// unless a `content-type` header is given
+    /// unless a `content-type` header is given. A body of just under 2 MiB fits in one
+    /// packet; a larger body is refused with 413 Payload Too Large
     #[arg(long)]
     pub body: Option<std::path::PathBuf>,
     /// Confirm that this command moves money: without it nothing is sent
@@ -610,7 +611,8 @@ pub struct ProbeArgs {
     #[arg(long = "header", value_name = "NAME: VALUE")]
     pub header: Vec<String>,
     /// A file whose bytes are sent unchanged as the request's body, as `application/json`
-    /// unless a `content-type` header is given
+    /// unless a `content-type` header is given. A body of just under 2 MiB fits in one
+    /// packet; a larger body is refused with 413 Payload Too Large
     #[arg(long)]
     pub body: Option<std::path::PathBuf>,
     /// Confirm that a probe with an amount moves money: without it nothing is sent

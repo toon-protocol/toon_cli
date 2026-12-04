@@ -116,6 +116,7 @@ where its paid requests pass. An app added with `--url` is not run here and has 
 `--method` and `--path` are the request the app receives, each `--header 'Name: value'` is put
 on it, and `--body` is a file whose bytes are sent unchanged as its body, as `application/json`
 unless a `content-type` header is given; without them the request is an empty `POST /`.
+A body of just under 2 MiB fits in one packet; a larger body is refused with 413 Payload Too Large.
 `--path` is joined beneath the route's own path, and the default `/` is that path itself: on a
 route that maps to `/upload`, leave `--path` unset. This, not the app's
 loopback address, is how you use it: a call to the loopback address is not paid.
