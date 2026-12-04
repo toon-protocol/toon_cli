@@ -435,9 +435,11 @@ pub fn files(leases: &Leases) -> Result<Vec<(String, Zeroizing<String>)>, Error>
 }
 
 /// Write the lease files of a backup into `leases`, each mode 0600; a file already there is
-/// an error.
+/// an error. Every file is checked first, so a file that fails leaves nothing written:
+/// the caller undoes the rest of a restore on this error, and a half-restored set would
+/// wedge the next attempt on the files it left behind.
 pub fn restore(leases: &Leases, files: &[(String, String)]) -> Result<Vec<PathBuf>, Error> {
-    let mut written = Vec::new();
+    let mut checked = Vec::new();
     for (name, text) in files {
         let lease = parse(text)
             .and_then(|members| members.into_iter().next())
@@ -450,11 +452,81 @@ pub fn restore(leases: &Leases, files: &[(String, String)]) -> Result<Vec<PathBu
             )));
         }
         let path = leases.path(&lease.workload_id)?;
-        if path.exists() {
+        if path.exists() || checked.iter().any(|(held, _)| held == &path) {
             return Err(io_error(format!("{} is there already.", path.display())));
         }
-        node::write(&path, text.as_bytes(), 0o600)?;
-        written.push(path);
+        checked.push((path, text));
+    }
+    let mut written = Vec::new();
+    for (path, text) in &checked {
+        node::write(path, text.as_bytes(), 0o600)?;
+        written.push(path.clone());
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lease_json(workload_id: &str) -> String {
+        json!({
+            "workload_id": workload_id,
+            "root_secret": "ab".repeat(32),
+            "provider": "cd".repeat(32),
+            "ilp_address": "g.far",
+            "connector_url": "http://far",
+            "connector_seal_key": format!("04{}", "ab".repeat(64)),
+            "listing": format!("30432:{}:basic", "cd".repeat(32)),
+            "listing_name": "basic",
+            "listing_version": 1,
+            "role": "primary",
+            "paid": 7,
+            "state": "live",
+            "error": Value::Null,
+            "created_at": 1_700_000_000,
+            "deployment": Value::Null,
+        })
+        .to_string()
+    }
+
+    fn stored(leases: &Leases) -> Vec<String> {
+        match std::fs::read_dir(leases.dir()) {
+            Ok(entries) => entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_restore_writes_a_lease_file_it_reads() {
+        let home = tempfile::tempdir().expect("a directory");
+        let leases = Leases::of_home(home.path());
+        let id = "ab".repeat(32);
+        let written = restore(&leases, &[(format!("{id}.json"), lease_json(&id))]).unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(leases.read(&id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_restore_that_fails_writes_nothing() {
+        let home = tempfile::tempdir().expect("a directory");
+        let leases = Leases::of_home(home.path());
+        let first = "ab".repeat(32);
+        let second = "cd".repeat(32);
+        // The second file names another workload than it holds.
+        let failed = restore(
+            &leases,
+            &[
+                (format!("{first}.json"), lease_json(&first)),
+                (format!("{second}.json"), lease_json(&first)),
+            ],
+        );
+        assert!(failed.is_err());
+        assert!(stored(&leases).is_empty(), "{:?}", stored(&leases));
+        // And a retry after the failure is not wedged by a file left behind.
+        restore(&leases, &[(format!("{first}.json"), lease_json(&first))]).unwrap();
+    }
 }
