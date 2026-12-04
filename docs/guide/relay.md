@@ -18,6 +18,10 @@ report's `outcome` is `published`, or `rejected`, `refused` or `wrong_fulfilment
 without publishing it: for an event that goes somewhere else, such as the body of a request to
 an app (`toon send --body`). The agent node need not be running.
 
+Both take `--tags-file <file>` in place of `--tags`: a file holding the same JSON. Use it when
+the tags are long, such as a part of a file as base64: one command-line argument holds about
+128 KiB.
+
 ## Read a relay
 
 `event query` is a plain NIP-01 `REQ` against any `ws://` or `wss://` relay. It needs no

@@ -764,6 +764,19 @@ pub fn verify(event: &Value) -> Result<(), String> {
         .map_err(|_| "the event's signature does not verify".to_owned())
 }
 
+/// The tags JSON a command was given: what `--tags-file` holds, else `--tags`.
+pub fn tags_given(tags: String, file: Option<&Path>) -> Result<String, Error> {
+    match file {
+        Some(file) => std::fs::read_to_string(file).map_err(|error| {
+            usage(format!(
+                "The --tags-file {} could not be read: {error}.",
+                file.display()
+            ))
+        }),
+        None => Ok(tags),
+    }
+}
+
 /// `toon event`.
 pub fn run(command: EventCommand) -> Result<Report, Error> {
     match command {
@@ -771,6 +784,7 @@ pub fn run(command: EventCommand) -> Result<Report, Error> {
             kind,
             content,
             tags,
+            tags_file,
             amount,
             relay: Some(relay),
             yes,
@@ -779,7 +793,7 @@ pub fn run(command: EventCommand) -> Result<Report, Error> {
             &relay,
             kind,
             &content,
-            &tags,
+            &tags_given(tags, tags_file.as_deref())?,
             amount,
             yes,
         ),
@@ -787,6 +801,7 @@ pub fn run(command: EventCommand) -> Result<Report, Error> {
             kind,
             content,
             tags,
+            tags_file,
             amount,
             relay: None,
             yes: _,
@@ -794,14 +809,20 @@ pub fn run(command: EventCommand) -> Result<Report, Error> {
             &home::resolve()?,
             kind,
             &content,
-            &tags,
+            &tags_given(tags, tags_file.as_deref())?,
             amount.unwrap_or(0),
         ),
         EventCommand::Sign {
             kind,
             content,
             tags,
-        } => print_signed(&home::resolve()?, kind, &content, &tags),
+            tags_file,
+        } => print_signed(
+            &home::resolve()?,
+            kind,
+            &content,
+            &tags_given(tags, tags_file.as_deref())?,
+        ),
         EventCommand::Query {
             relay,
             filter,

@@ -231,6 +231,118 @@ fn a_signed_event_is_printed_and_not_published() {
     assert_eq!(query.json()["events"], serde_json::json!([]));
 }
 
+/// Whether `event`'s id is the hash of what it holds and its signature is its pubkey's.
+fn verifies(event: &Value) -> bool {
+    use k256::schnorr::signature::hazmat::PrehashVerifier;
+    use sha2::Digest;
+
+    let serialized = serde_json::json!([
+        0,
+        event["pubkey"],
+        event["created_at"],
+        event["kind"],
+        event["tags"],
+        event["content"]
+    ])
+    .to_string();
+    let id = sha2::Sha256::digest(serialized.as_bytes());
+    let key = hex::decode(event["pubkey"].as_str().unwrap()).unwrap();
+    let signature = hex::decode(event["sig"].as_str().unwrap()).unwrap();
+    event["id"] == hex::encode(id)
+        && k256::schnorr::VerifyingKey::from_bytes(&key)
+            .unwrap()
+            .verify_prehash(
+                &id,
+                &k256::schnorr::Signature::try_from(signature.as_slice()).unwrap(),
+            )
+            .is_ok()
+}
+
+#[test]
+fn sign_reads_tags_too_long_for_a_command_line_from_a_file() {
+    let chain = FakeChain::start();
+    let machine = Machine::new();
+    assert_eq!(machine.init_on(&chain).exit_code, 0);
+    // 1 MiB of a file as base64: about 1.3 MiB, ten times what one argument may hold.
+    let chunk = "QUJD".repeat(1024 * 1024 / 3 + 1);
+    let tags = serde_json::json!([["i", chunk, "blob"], ["param", "chunkIndex", "0"]]);
+    let file = machine.home().join("tags.json");
+    std::fs::write(&file, tags.to_string()).unwrap();
+
+    let signed = sign(
+        &machine,
+        &["--kind", "5094", "--tags-file", file.to_str().unwrap()],
+    );
+
+    assert_eq!(signed.exit_code, 0, "{}", signed.stderr);
+    let event: Value = serde_json::from_str(&signed.stdout).expect("the event alone");
+    assert_eq!(event["kind"], 5094);
+    assert_eq!(event["tags"], tags);
+    assert!(verifies(&event), "the id or the signature does not verify");
+}
+
+#[test]
+fn publish_reads_its_tags_from_a_file() {
+    let node = running();
+    let file = node.machine.home().join("tags.json");
+    std::fs::write(&file, r#"[["t","toon"]]"#).unwrap();
+
+    let published = node.publish(&["--kind", "1", "--tags-file", file.to_str().unwrap()]);
+
+    assert_eq!(published.exit_code, 0, "{}", published.stdout);
+    let event = published.json()["event"].clone();
+    assert_eq!(event["tags"], serde_json::json!([["t", "toon"]]));
+    let query = node.machine.toon(&[
+        "event",
+        "query",
+        &node.relay_url(),
+        "--filter",
+        r#"{"kinds":[1]}"#,
+        "--json",
+    ]);
+    assert_eq!(query.json()["events"], Value::Array(vec![event]));
+}
+
+#[test]
+fn a_tags_file_that_cannot_be_read_or_comes_with_tags_is_usage() {
+    let machine = Machine::new();
+    let missing = machine.home().join("missing.json");
+
+    let unread = machine.toon(&[
+        "event",
+        "sign",
+        "--kind",
+        "1",
+        "--tags-file",
+        missing.to_str().unwrap(),
+        "--json",
+    ]);
+    let both = machine.toon(&[
+        "event",
+        "sign",
+        "--kind",
+        "1",
+        "--tags",
+        "[]",
+        "--tags-file",
+        missing.to_str().unwrap(),
+        "--json",
+    ]);
+
+    let error = unread.json()["error"].clone();
+    assert_eq!(error["code"], "usage", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read"),
+        "{error}"
+    );
+    assert_eq!(unread.exit_code, 2);
+    assert_eq!(both.json()["error"]["code"], "usage", "{}", both.stdout);
+    assert_eq!(both.exit_code, 2);
+}
+
 #[test]
 fn sign_needs_no_running_agent_node_and_its_text_is_the_event_alone() {
     let chain = FakeChain::start();

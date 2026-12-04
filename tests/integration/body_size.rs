@@ -157,6 +157,54 @@ fn a_body_over_the_limit_is_refused_before_anything_is_paid_and_the_error_states
 }
 
 #[test]
+fn a_signed_event_holding_a_1_mib_chunk_as_base64_reaches_a_paid_app_in_one_packet() {
+    let paid = beside_a_paid_app();
+    // 1 MiB of a file as base64, about 1.3 MiB: far past what one argument may hold.
+    let chunk = "QUJD".repeat(1024 * KIB / 3 + 1);
+    let tags = serde_json::json!([["i", chunk, "blob"], ["param", "chunkIndex", "0"]]);
+    let tags_file = paid.near.machine.home().join("tags.json");
+    fs::write(&tags_file, tags.to_string()).unwrap();
+    let signed = paid.near.toon(&[
+        "event",
+        "sign",
+        "--kind",
+        "5094",
+        "--tags-file",
+        tags_file.to_str().unwrap(),
+    ]);
+    assert_eq!(signed.exit_code, 0, "{}", signed.stderr);
+    // As `toon event sign ... > event.json` leaves it.
+    let event_file = paid.near.machine.home().join("event.json");
+    fs::write(&event_file, &signed.stdout).unwrap();
+    let sealed = paid.far.url();
+
+    let run = paid.near.toon(&[
+        "send",
+        INBOX,
+        "--seal-to",
+        &sealed,
+        "--body",
+        event_file.to_str().unwrap(),
+        "--amount",
+        &PRICE.to_string(),
+        "--yes",
+        "--json",
+    ]);
+
+    let report = run.json();
+    assert_eq!(report["outcome"], "fulfilled", "{report}");
+    assert_eq!(report["paid"], PRICE, "{report}");
+    let seen = paid.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        body_of(&seen[0]) == signed.stdout.as_bytes(),
+        "the event arrived changed"
+    );
+    let arrived: serde_json::Value = serde_json::from_slice(body_of(&seen[0])).unwrap();
+    assert_eq!(arrived["tags"], tags);
+}
+
+#[test]
 fn the_help_of_send_and_probe_states_how_much_one_packet_carries() {
     let machine = crate::support::Machine::new();
 

@@ -125,13 +125,20 @@ which is the body and a few hundred bytes around it (the method, path, headers a
 keep a `--body` file under 2,000 KiB. A larger packet is refused by your own connector with
 `send_failed` before it leaves: nothing is sent or paid. To move a larger file, send it in
 parts to an app that takes parts. A part carried as base64 inside a signed event grows by a
-third, so cut the file into parts of 1 MiB or, at most, 1,500,000 bytes.
+third, so cut the file into parts of 1 MiB or, at most, 1,500,000 bytes, and give
+`toon event sign` its tags with `--tags-file`.
 
 An app that takes a signed event as its body is sent one made by `toon event sign`, which
 prints an event signed with the agent identity and publishes nothing:
 
 ```sh
 toon event sign --kind 5301 --tags '[["i","https://example.com","url"]]' > body.json
+```
+
+Tags too long for a command line, such as a part of a file as base64, go in a file:
+
+```sh
+toon event sign --kind 5094 --tags-file tags.json > body.json
 ```
 
 A packet to an app behind your own connector needs no `--seal-to`. Others reach it over a

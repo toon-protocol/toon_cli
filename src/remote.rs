@@ -760,14 +760,21 @@ pub fn run(path: &Path, app: Option<&str>, command: Command) -> Result<Report, E
                     kind,
                     content,
                     tags,
+                    tags_file,
                 },
-        } => event_sign(&KeyFile::load(path)?, kind, &content, &tags),
+        } => event_sign(
+            &KeyFile::load(path)?,
+            kind,
+            &content,
+            &crate::event::tags_given(tags, tags_file.as_deref())?,
+        ),
         Command::Event {
             command:
                 EventCommand::Publish {
                     kind,
                     content,
                     tags,
+                    tags_file,
                     amount,
                     relay: None,
                     yes: _,
@@ -775,7 +782,11 @@ pub fn run(path: &Path, app: Option<&str>, command: Command) -> Result<Report, E
         } => event_publish(
             &KeyFile::load(path)?,
             app,
-            (kind, &content, &tags),
+            (
+                kind,
+                &content,
+                &crate::event::tags_given(tags, tags_file.as_deref())?,
+            ),
             amount.unwrap_or(0),
         ),
         Command::Message {
