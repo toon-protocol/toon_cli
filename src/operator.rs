@@ -1618,13 +1618,14 @@ const NOTHING_SENT_400: &str = " Nothing was sent or paid.";
 
 /// What a refusal with 413 says. The connector reads a packet up to its request limit before
 /// it decodes it, so a packet over the limit is refused whole: nothing is originated. An
-/// agent node's connector reads at the connector's default, which is the figure stated.
+/// agent node's connector reads at the connector's default, which is the figure stated. Every
+/// packet `toon` sends comes here (a body, an event, a wrap), so the words name none of them.
 fn too_large() -> String {
     format!(
         "The packet is too large to send: the connector refused it with 413 Payload Too Large. \
-         One packet carries about 2 MiB ({} bytes) in all: the body and a few hundred bytes \
-         around it. Nothing was sent or paid. Send a smaller body, or split it across several \
-         sends if the app takes it in parts.",
+         One packet carries about 2 MiB ({} bytes) in all: what it carries and a few hundred \
+         bytes around it. Nothing was sent or paid. Send less in one packet, or split it across \
+         several sends if what receives it takes it in parts.",
         connector_domain::RequestLimit::DEFAULT.bytes()
     )
 }
@@ -2915,9 +2916,9 @@ mod tests {
         assert_eq!(
             failure.message,
             "The packet is too large to send: the connector refused it with 413 Payload Too \
-             Large. One packet carries about 2 MiB (2097152 bytes) in all: the body and a few \
-             hundred bytes around it. Nothing was sent or paid. Send a smaller body, or split it \
-             across several sends if the app takes it in parts."
+             Large. One packet carries about 2 MiB (2097152 bytes) in all: what it carries and a \
+             few hundred bytes around it. Nothing was sent or paid. Send less in one packet, or \
+             split it across several sends if what receives it takes it in parts."
         );
         assert_eq!(failure.code, ErrorCode::SendFailed);
         assert_eq!(

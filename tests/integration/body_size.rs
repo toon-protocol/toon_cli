@@ -145,9 +145,9 @@ fn a_body_over_the_limit_is_refused_before_anything_is_paid_and_the_error_states
     assert_eq!(
         error["message"],
         "The packet is too large to send: the connector refused it with 413 Payload Too Large. \
-         One packet carries about 2 MiB (2097152 bytes) in all: the body and a few hundred bytes \
-         around it. Nothing was sent or paid. Send a smaller body, or split it across several \
-         sends if the app takes it in parts."
+         One packet carries about 2 MiB (2097152 bytes) in all: what it carries and a few hundred \
+         bytes around it. Nothing was sent or paid. Send less in one packet, or split it across \
+         several sends if what receives it takes it in parts."
     );
     assert_eq!(run.exit_code, 1);
     assert_eq!(run.stderr, "");
@@ -160,10 +160,7 @@ fn a_body_over_the_limit_is_refused_before_anything_is_paid_and_the_error_states
 fn a_signed_event_holding_a_1_mib_chunk_as_base64_reaches_a_paid_app_in_one_packet() {
     let paid = beside_a_paid_app();
     // 1 MiB of a file as base64, about 1.3 MiB: far past what one argument may hold.
-    let chunk = "QUJD".repeat(1024 * KIB / 3 + 1);
-    let tags = serde_json::json!([["i", chunk, "blob"], ["param", "chunkIndex", "0"]]);
-    let tags_file = paid.near.machine.home().join("tags.json");
-    fs::write(&tags_file, tags.to_string()).unwrap();
+    let (tags_file, tags) = crate::support::chunk_tags_file(&paid.near.machine, 1024 * KIB);
     let signed = paid.near.toon(&[
         "event",
         "sign",

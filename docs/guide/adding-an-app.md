@@ -121,12 +121,14 @@ route that maps to `/upload`, leave `--path` unset. This, not the app's
 loopback address, is how you use it: a call to the loopback address is not paid.
 
 One send is one packet, and a packet carries about 2 MiB. The limit is on the sealed packet,
-which is the body and a few hundred bytes around it (the method, path, headers and the seal), so
+which is what it carries and a few hundred bytes around it (the method, path, headers and the seal), so
 keep a `--body` file under 2,000 KiB. A larger packet is refused by your own connector with
 `send_failed` before it leaves: nothing is sent or paid. To move a larger file, send it in
 parts to an app that takes parts. A part carried as base64 inside a signed event grows by a
 third, so cut the file into parts of 1 MiB or, at most, 1,500,000 bytes, and give
-`toon event sign` its tags with `--tags-file`.
+`toon event sign` its tags with `--tags-file`. With an agent key the event is signed by the
+supervisor, which reads an order of up to 2 MiB, so the same parts fit; tags past that are
+refused with `usage` and nothing is signed.
 
 An app that takes a signed event as its body is sent one made by `toon event sign`, which
 prints an event signed with the agent identity and publishes nothing:

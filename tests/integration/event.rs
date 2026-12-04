@@ -264,10 +264,7 @@ fn sign_reads_tags_too_long_for_a_command_line_from_a_file() {
     let machine = Machine::new();
     assert_eq!(machine.init_on(&chain).exit_code, 0);
     // 1 MiB of a file as base64: about 1.3 MiB, ten times what one argument may hold.
-    let chunk = "QUJD".repeat(1024 * 1024 / 3 + 1);
-    let tags = serde_json::json!([["i", chunk, "blob"], ["param", "chunkIndex", "0"]]);
-    let file = machine.home().join("tags.json");
-    std::fs::write(&file, tags.to_string()).unwrap();
+    let (file, tags) = support::chunk_tags_file(&machine, 1024 * 1024);
 
     let signed = sign(
         &machine,
@@ -341,6 +338,71 @@ fn a_tags_file_that_cannot_be_read_or_comes_with_tags_is_usage() {
     assert_eq!(unread.exit_code, 2);
     assert_eq!(both.json()["error"]["code"], "usage", "{}", both.stdout);
     assert_eq!(both.exit_code, 2);
+}
+
+#[test]
+fn a_tags_file_that_is_not_tags_is_usage_that_names_the_flag_and_echoes_nothing_of_the_file() {
+    let machine = Machine::new();
+    let file = machine.home().join("tags.json");
+    let run = |command: &str, holds: &str| {
+        std::fs::write(&file, holds).unwrap();
+        machine.toon(&[
+            "event",
+            command,
+            "--kind",
+            "1",
+            "--tags-file",
+            file.to_str().unwrap(),
+            "--json",
+        ])
+    };
+
+    for command in ["sign", "publish"] {
+        let not_json = run(command, "[[\"hunter2-not-for-print\"");
+        let not_tags = run(command, r#"{"hunter2-not-for-print":1}"#);
+
+        let path = file.display();
+        assert_eq!(
+            not_json.json()["error"]["message"],
+            format!(
+                "The --tags-file {path} is not JSON: EOF while parsing a list at line 1 column 25."
+            )
+        );
+        assert_eq!(
+            not_tags.json()["error"]["message"],
+            format!(
+                "The --tags-file {path} must hold a JSON array of non-empty arrays of strings, \
+                 like [[\"t\",\"toon\"]]."
+            )
+        );
+        for run in [not_json, not_tags] {
+            assert_eq!(run.json()["error"]["code"], "usage", "{}", run.stdout);
+            assert_eq!(run.exit_code, 2);
+            assert!(!run.stdout.contains("hunter2"), "{}", run.stdout);
+        }
+    }
+}
+
+#[test]
+fn publish_refuses_a_tags_file_together_with_tags() {
+    let machine = Machine::new();
+    let file = machine.home().join("tags.json");
+    std::fs::write(&file, "[]").unwrap();
+
+    let run = machine.toon(&[
+        "event",
+        "publish",
+        "--kind",
+        "1",
+        "--tags",
+        "[]",
+        "--tags-file",
+        file.to_str().unwrap(),
+        "--json",
+    ]);
+
+    assert_eq!(run.json()["error"]["code"], "usage", "{}", run.stdout);
+    assert_eq!(run.exit_code, 2);
 }
 
 #[test]

@@ -49,6 +49,17 @@ pub fn seal_key(url: &str) -> String {
         .to_owned()
 }
 
+/// Tags that carry `bytes` bytes of a file as base64 in one tag, a third longer than the
+/// file, as an app that takes a file in parts is sent one; and the file in `machine`'s home
+/// that holds them, for `--tags-file`.
+pub fn chunk_tags_file(machine: &Machine, bytes: usize) -> (PathBuf, Value) {
+    let chunk = "QUJD".repeat(bytes.div_ceil(3));
+    let tags = serde_json::json!([["i", chunk, "blob"], ["param", "chunkIndex", "0"]]);
+    let file = machine.home().join("tags.json");
+    std::fs::write(&file, tags.to_string()).expect("the tags file");
+    (file, tags)
+}
+
 /// A `connector_seal_key` that is 65 bytes beginning `04`, so it is read as a key, and is
 /// no point on the curve, so nothing can be sealed to it.
 pub const UNSEALABLE_KEY: &str =
