@@ -12,7 +12,9 @@
 //     `## User Stories` section);
 //   - nothing blocks it: no open issue in GitHub's native "blocked by"
 //     relationship, and no open issue listed under the `## Blocked by` heading
-//     that to-tickets writes when the native relationship is not used;
+//     that to-tickets writes when the native relationship is not used
+//     (a heading or number quoted in a fenced code block, or in inline code,
+//     does not count);
 //   - no open PR already exists for its branch (`sandcastle/issue-N`).
 //
 // A blocked issue is skipped quietly and keeps its label. The workflow sweeps
@@ -75,9 +77,42 @@ function facts(number: number): IssueFacts {
   return JSON.parse(out) as IssueFacts;
 }
 
+/**
+ * `body` with fenced code blocks and inline code spans blanked out, keeping
+ * the line count so line-anchored matches keep their positions. A template
+ * quoted in a fence - or an issue number mentioned in backticks - is not a
+ * real heading or blocker. Fence detection follows CommonMark: at most three
+ * leading spaces, ``` or ~~~, closed by a fence of the same character at
+ * least as long.
+ */
+export function stripCode(body: string): string {
+  const out: string[] = [];
+  let fence: string | null = null;
+  for (const line of body.split('\n')) {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
+    if (fence === null && marker !== undefined) {
+      fence = marker;
+      out.push('');
+    } else if (fence !== null) {
+      if (
+        marker !== undefined &&
+        marker[0] === fence[0] &&
+        marker.length >= fence.length &&
+        line.trim() === marker
+      ) {
+        fence = null;
+      }
+      out.push('');
+    } else {
+      out.push(line.replace(/(`+)([^`]*?)\1/g, (m) => ' '.repeat(m.length)));
+    }
+  }
+  return out.join('\n');
+}
+
 /** Issue numbers referenced under a `## Blocked by` heading, up to the next heading. */
-function blockersInBody(body: string): number[] {
-  const section = /^##\s+Blocked by\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/im.exec(body);
+export function blockersInBody(body: string): number[] {
+  const section = /^##\s+Blocked by\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/im.exec(stripCode(body));
   if (!section) return [];
   return [...section[1]!.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1]));
 }
@@ -109,7 +144,7 @@ function reasonToSkip(issue: IssueFacts): string | null {
   const wayfinder = issue.labels.nodes.find((l) => l.name.startsWith('wayfinder:'));
   if (wayfinder) return `a ${wayfinder.name} ticket, for a human`;
   if (issue.subIssues.totalCount > 0) return 'has sub-issues (a spec, not a ticket)';
-  if (/^##\s+User Stories\s*$/im.test(issue.body)) return 'written from the to-spec template';
+  if (/^##\s+User Stories\s*$/im.test(stripCode(issue.body))) return 'written from the to-spec template';
 
   const native = issue.blockedBy.nodes.filter((b) => b.state === 'OPEN').map((b) => b.number);
   if (native.length > 0) return `blocked by #${native.join(', #')}`;
@@ -162,4 +197,4 @@ function main() {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `issues=${json}\n`);
 }
 
-main();
+if (process.argv[1]?.endsWith('ready-issues.ts')) main();
