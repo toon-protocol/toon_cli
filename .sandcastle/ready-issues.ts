@@ -12,7 +12,9 @@
 //     `## User Stories` section);
 //   - nothing blocks it: no open issue in GitHub's native "blocked by"
 //     relationship, and no open issue listed under the `## Blocked by` heading
-//     that to-tickets writes when the native relationship is not used;
+//     that to-tickets writes when the native relationship is not used — or on
+//     the documented `Blocked by: #n` fallback line
+//     (`docs/agents/issue-tracker.md`).
 //   - no open PR already exists for its branch (`sandcastle/issue-N`).
 //
 // A blocked issue is skipped quietly and keeps its label. The workflow sweeps
@@ -75,11 +77,20 @@ function facts(number: number): IssueFacts {
   return JSON.parse(out) as IssueFacts;
 }
 
-/** Issue numbers referenced under a `## Blocked by` heading, up to the next heading. */
-function blockersInBody(body: string): number[] {
+/** Issue numbers referenced under a `## Blocked by` heading, up to the next
+ * heading — or on a documented `Blocked by: #n, #n` fallback line
+ * (`docs/agents/issue-tracker.md`), used where native dependencies are not
+ * available. Duplicates across the two forms are returned once. */
+export function blockersInBody(body: string): number[] {
+  const found = new Set<number>();
   const section = /^##\s+Blocked by\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/im.exec(body);
-  if (!section) return [];
-  return [...section[1]!.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1]));
+  if (section) {
+    for (const m of section[1]!.matchAll(/(?<![\w/])#(\d+)\b/g)) found.add(Number(m[1]));
+  }
+  for (const line of body.matchAll(/^Blocked by:\s*(.+)$/gim)) {
+    for (const m of line[1]!.matchAll(/(?<![\w/])#(\d+)\b/g)) found.add(Number(m[1]));
+  }
+  return [...found];
 }
 
 function isOpen(number: number): boolean {
@@ -115,7 +126,7 @@ function reasonToSkip(issue: IssueFacts): string | null {
   if (native.length > 0) return `blocked by #${native.join(', #')}`;
 
   const listed = blockersInBody(issue.body).filter((n) => n !== issue.number && isOpen(n));
-  if (listed.length > 0) return `blocked by #${listed.join(', #')} (## Blocked by)`;
+  if (listed.length > 0) return `blocked by #${listed.join(', #')} (listed in body)`;
 
   if (hasOpenPr(issue.number)) return 'already has an open PR';
   return null;
@@ -162,4 +173,4 @@ function main() {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `issues=${json}\n`);
 }
 
-main();
+if (process.argv[1]?.endsWith('ready-issues.ts')) main();
