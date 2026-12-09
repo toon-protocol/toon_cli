@@ -626,7 +626,7 @@ pub enum Chain {
 }
 
 impl Chain {
-    /// The string the connector reads as `chain`.
+    /// The chain as `--chain` spells it.
     pub fn name(self) -> &'static str {
         match self {
             Chain::Evm => "evm",

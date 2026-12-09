@@ -50,6 +50,11 @@ the other settle on more than one chain: the connector refuses to choose for you
 fails with `peer_failed` and says to run it again with `--chain`, and nothing is counted
 against the spending limit. `create` applies its one `--chain` to both peerings.
 
+The connector takes the choice as a CAIP-2 `network`, not as a chain, so `toon` sends
+`--chain evm` as `eip155:<chain id>` (`eip155:84532` on the devnet) and `--chain solana` as
+`solana:<genesis prefix>`, from your agent node's own settings. A chain your connector does
+not settle on is refused before anything is sent.
+
 Each states its amount and does nothing without `--yes`: it fails with `not_confirmed` and
 prints what it would have moved. So the safe way to see what a command costs is to run it
 without `--yes`:
