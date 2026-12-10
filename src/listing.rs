@@ -138,6 +138,17 @@ fn listing_of(event: &Value, name: &str) -> Option<Listing> {
     })
 }
 
+/// Whether `event` is the author's NIP-09 deletion of the Listing `coordinate` names:
+/// validly signed by the author and at or after the Listing's `created_at`.
+fn deletes(event: &Value, author: &str, coordinate: &str, created: u64) -> bool {
+    authentic(event, 5, author)
+        && event["created_at"].as_u64().unwrap_or(0) >= created
+        && event["tags"].as_array().is_some_and(|tags| {
+            tags.iter()
+                .any(|tag| tag[0] == "a" && tag[1].as_str() == Some(coordinate))
+        })
+}
+
 /// Read the Listing at `coordinate` and its author's Profile from `relays`: the newest
 /// version of the Listing, refused when withdrawn, and the newest Profile.
 pub fn resolve(
@@ -202,9 +213,9 @@ pub fn resolve(
             )
         })?;
     let created = newest["created_at"].as_u64().unwrap_or(0);
-    let deleted = deletions.iter().any(|event| {
-        authentic(event, 5, author) && event["created_at"].as_u64().unwrap_or(0) >= created
-    });
+    let deleted = deletions
+        .iter()
+        .any(|event| deletes(event, author, &coordinate.text(), created));
     let listing = listing_of(&newest, name);
     if deleted || content(&newest).is_none() {
         return Err(not_found(
@@ -245,6 +256,32 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k256::schnorr::SigningKey;
+    use sha2::{Digest, Sha256};
+
+    /// The public key, in hex, of the key whose secret is 32 bytes of `byte`.
+    fn pubkey(byte: u8) -> String {
+        let key = SigningKey::from_bytes(&[byte; 32]).expect("a key");
+        hex::encode(key.verifying_key().to_bytes())
+    }
+
+    /// An event of `kind` signed by the key whose secret is 32 bytes of `byte`.
+    fn signed(byte: u8, created_at: u64, kind: u64, tags: Value, content: &str) -> Value {
+        let key = SigningKey::from_bytes(&[byte; 32]).expect("a key");
+        let pubkey = hex::encode(key.verifying_key().to_bytes());
+        let serialized = json!([0, pubkey, created_at, kind, tags, content]).to_string();
+        let id: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
+        let signature = key.sign_raw(&id, &[0u8; 32]).expect("a signature");
+        json!({
+            "id": hex::encode(id),
+            "pubkey": pubkey,
+            "created_at": created_at,
+            "kind": kind,
+            "tags": tags,
+            "content": content,
+            "sig": hex::encode(signature.to_bytes()),
+        })
+    }
 
     #[test]
     fn a_coordinate_keeps_the_colons_of_its_name() {
@@ -255,5 +292,64 @@ mod tests {
         assert!(parse_coordinate(&format!("30433:{author}:x")).is_err());
         assert!(parse_coordinate(&format!("30432:{}:x", "AB".repeat(32))).is_err());
         assert!(parse_coordinate("basic").is_err());
+    }
+
+    #[test]
+    fn a_deletion_naming_this_listing_withdraws_it() {
+        let author = pubkey(0x22);
+        let coordinate = format!("30432:{author}:basic");
+        let deletion = signed(
+            0x22,
+            1_700_000_100,
+            5,
+            json!([["a", coordinate]]),
+            "withdrawn",
+        );
+        assert!(deletes(&deletion, &author, &coordinate, 1_700_000_000));
+    }
+
+    #[test]
+    fn a_deletion_of_another_listing_does_not_withdraw_this_one() {
+        let author = pubkey(0x22);
+        let coordinate = format!("30432:{author}:basic");
+        let other = format!("30432:{author}:other");
+        let deletion = signed(0x22, 1_700_000_100, 5, json!([["a", other]]), "withdrawn");
+        assert!(!deletes(&deletion, &author, &coordinate, 1_700_000_000));
+    }
+
+    #[test]
+    fn a_deletion_without_an_a_tag_does_not_withdraw() {
+        let author = pubkey(0x22);
+        let coordinate = format!("30432:{author}:basic");
+        let deletion = signed(0x22, 1_700_000_100, 5, json!([["k", "30432"]]), "withdrawn");
+        assert!(!deletes(&deletion, &author, &coordinate, 1_700_000_000));
+    }
+
+    #[test]
+    fn a_deletion_before_the_listing_does_not_withdraw_it() {
+        let author = pubkey(0x22);
+        let coordinate = format!("30432:{author}:basic");
+        let deletion = signed(
+            0x22,
+            1_700_000_000 - 1,
+            5,
+            json!([["a", coordinate]]),
+            "withdrawn",
+        );
+        assert!(!deletes(&deletion, &author, &coordinate, 1_700_000_000));
+    }
+
+    #[test]
+    fn a_deletion_by_another_author_does_not_withdraw() {
+        let author = pubkey(0x22);
+        let coordinate = format!("30432:{author}:basic");
+        let deletion = signed(
+            0x33,
+            1_700_000_100,
+            5,
+            json!([["a", coordinate]]),
+            "withdrawn",
+        );
+        assert!(!deletes(&deletion, &author, &coordinate, 1_700_000_000));
     }
 }
