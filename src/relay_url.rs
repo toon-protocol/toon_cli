@@ -42,7 +42,12 @@ impl RelayUrl {
                 (host, after.strip_prefix(':'))
             }
             None => match authority.rsplit_once(':') {
-                Some((host, port)) => (host, Some(port)),
+                Some((host, port)) if !host.contains(':') => (host, Some(port)),
+                // More than one colon names an unbracketed IPv6 address, not a host and a
+                // port: `ws://::1` is not a relay at host `:` on port 1.
+                Some(_) => {
+                    return Err(format!("{relay} has no valid host."));
+                }
                 None => (authority, None),
             },
         };
@@ -119,6 +124,15 @@ mod tests {
             RelayUrl::parse("ws://relay.example:81/a:b"),
             at(false, "relay.example", 81)
         );
+    }
+
+    #[test]
+    fn an_unbracketed_ipv6_address_is_an_error() {
+        for relay in ["ws://::1", "ws://::1:7100", "ws://2001:db8::1"] {
+            assert!(RelayUrl::parse(relay).is_err(), "{relay}");
+        }
+        // The bracketed form stays fine.
+        assert_eq!(RelayUrl::parse("ws://[::1]:7100"), at(false, "::1", 7100));
     }
 
     #[test]
