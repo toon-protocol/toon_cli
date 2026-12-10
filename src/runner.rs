@@ -541,7 +541,26 @@ fn healthy(address: SocketAddr) -> bool {
     let mut answer = String::new();
     stream.write_all(request.as_bytes()).is_ok()
         && stream.read_to_string(&mut answer).is_ok()
-        && answer.starts_with("HTTP/1.1 200")
+        && is_200(&answer)
+}
+
+/// Whether `answer` is an HTTP answer with a 200 status. The guide asks an app to answer
+/// `GET /health` with `200` and names no HTTP version, so an answer in HTTP/1.0 counts
+/// beside one in HTTP/1.1: a minimal server speaks 1.0.
+fn is_200(answer: &str) -> bool {
+    let Some(rest) = answer.strip_prefix("HTTP/") else {
+        return false;
+    };
+    let Some((version, status)) = rest.split_once(' ') else {
+        return false;
+    };
+    !version.is_empty()
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && status
+            .strip_prefix("200")
+            .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\r', '\n']))
 }
 
 /// Runs an app as a child process of the supervisor, on a loopback port it picks.
@@ -1122,6 +1141,37 @@ mod tests {
             "a stopped app answers nothing"
         );
         app.stop();
+    }
+
+    #[test]
+    fn an_app_answering_http_1_0_200_is_healthy() {
+        // An app that answers `GET /health` with `200` is healthy whatever HTTP version
+        // it speaks: the guide asks for a 200, not for HTTP/1.1.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = listener.local_addr().expect("an address");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        assert!(healthy(address), "an HTTP/1.0 200 is a healthy answer");
+    }
+
+    #[test]
+    fn a_health_answer_is_healthy_in_either_http_version_and_only_on_a_200() {
+        assert!(is_200("HTTP/1.1 200 OK\r\n\r\n"));
+        assert!(is_200("HTTP/1.0 200 OK\r\n\r\n"));
+        assert!(is_200("HTTP/1.0 200"));
+        assert!(!is_200("HTTP/1.1 404 Not Found\r\n\r\n"));
+        assert!(!is_200("HTTP/1.1 2000\r\n\r\n"));
+        assert!(!is_200("HTTP/1.1 200OK\r\n\r\n"));
+        assert!(!is_200("not http at all"));
+        assert!(!is_200(""));
     }
 
     #[test]
