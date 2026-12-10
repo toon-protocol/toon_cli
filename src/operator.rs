@@ -38,6 +38,39 @@ pub struct Surface {
     plaintext_peers: bool,
     /// What the connector's key must hold for gas, to name when a write is refused for it.
     gas: Option<GasRefusal>,
+    /// The CAIP-2 networks the connector settles on, as far as its TOON app's settings name
+    /// them: what `--chain` is sent as.
+    networks: Networks,
+}
+
+/// What a connector settles on for each chain, as far as it is known without asking the
+/// connector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Networks {
+    pub evm: Settles,
+    pub solana: Settles,
+}
+
+/// Whether a connector settles on a chain, and on which network of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Settles {
+    /// The connector does not settle on the chain.
+    Nowhere,
+    /// Not known here: an agent key holds no settings, and a sandbox's Solana cluster has no
+    /// fixed genesis. The connector's refusal names the network.
+    #[default]
+    Unnamed,
+    /// The CAIP-2 network: `eip155:<chain id>` or `solana:<genesis prefix>`.
+    On(String),
+}
+
+impl Networks {
+    fn on(&self, chain: Chain) -> &Settles {
+        match chain {
+            Chain::Evm => &self.evm,
+            Chain::Solana => &self.solana,
+        }
+    }
 }
 
 fn failed(code: ErrorCode, message: String) -> Error {
@@ -95,6 +128,7 @@ pub fn surface_of(home: &Path, name: Option<&str>) -> Result<Surface, Error> {
         held: None,
         plaintext_peers: app.plaintext_peers,
         gas: GasRefusal::of(home, state.network, app),
+        networks: app.networks(),
     })
 }
 
@@ -552,6 +586,7 @@ impl Surface {
             held: Some(Zeroizing::new(secret)),
             plaintext_peers: false,
             gas: None,
+            networks: Networks::default(),
         }
     }
 
@@ -599,10 +634,10 @@ pub struct PeerAdd<'a> {
 }
 
 /// What the connector's answer to a peering is when this connector and the other settle on
-/// more than one chain and the request named none: the end of its refusal, which it makes
-/// before any channel is opened. The chains on offer sit between [`AMBIGUOUS_CHAIN_LIST`]
-/// and this. Pinned by a test against the connector the build embeds.
-pub(crate) const AMBIGUOUS_CHAIN: &str = "; name one as `chain` in the request";
+/// more than one network and the request named none: the end of its refusal, which it makes
+/// before any channel is opened. The CAIP-2 networks on offer sit between
+/// [`AMBIGUOUS_CHAIN_LIST`] and this. Pinned by a test against the connector the build embeds.
+pub(crate) const AMBIGUOUS_CHAIN: &str = "; name one as `network` (CAIP-2) in the request";
 pub(crate) const AMBIGUOUS_CHAIN_LIST: &str = " share settlement on ";
 
 /// The chains the connector listed in its ambiguous-chain refusal `text`, if it is one.
@@ -610,6 +645,21 @@ fn ambiguous_chains(text: &str) -> Option<&str> {
     let (before, _) = text.split_once(AMBIGUOUS_CHAIN)?;
     let (_, chains) = before.split_once(AMBIGUOUS_CHAIN_LIST)?;
     Some(chains.trim())
+}
+
+/// The one network of `chain` in the connector's `list` of CAIP-2 networks, if there is
+/// exactly one.
+fn only_on(chain: Chain, list: &str) -> Option<&str> {
+    let namespace = match chain {
+        Chain::Evm => "eip155:",
+        Chain::Solana => "solana:",
+    };
+    let mut on = list
+        .split(',')
+        .map(str::trim)
+        .filter(|network| network.starts_with(namespace));
+    let network = on.next()?;
+    on.next().is_none().then_some(network)
 }
 
 /// What the connector's answer to a peering is on the connector's own words: it confirmed
@@ -675,10 +725,35 @@ pub fn peer_add_on(surface: &Surface, add: &PeerAdd) -> Result<Peered, Error> {
         "max_packet_amount": add.max_packet_amount,
         "deposit": add.deposit,
     });
-    if let (Some(chain), Some(members)) = (add.chain, body.as_object_mut()) {
-        members.insert("chain".into(), json!(chain.name()));
+    // The connector takes no `chain` (its ADR 0086): a peering is on one network, named in
+    // CAIP-2 form, so the chain is sent as the network this connector settles on for it.
+    let named = add.chain.map(|chain| (chain, surface.networks.on(chain)));
+    match named {
+        Some((_, Settles::On(network))) => body["network"] = json!(network),
+        Some((chain, Settles::Nowhere)) => {
+            return Err(Error {
+                nothing_sent: true,
+                ..failed(
+                    ErrorCode::PeerFailed,
+                    format!(
+                        "{} does not settle on {}, so no peering can be made on it.                          Nothing was sent.",
+                        surface.toon_app,
+                        chain.name()
+                    ),
+                )
+            })
+        }
+        Some((_, Settles::Unnamed)) | None => {}
     }
     let (mut status, mut text) = write(surface, reqwest::Method::POST, "/peers", Some(&body))?;
+    // The chain's network is not known here, and the connector refused to choose: its
+    // refusal lists the networks on offer, and the chain's one among them is the answer.
+    if let (400, Some((chain, Settles::Unnamed))) = (status, named) {
+        if let Some(network) = ambiguous_chains(&text).and_then(|list| only_on(chain, list)) {
+            body["network"] = json!(network);
+            (status, text) = write(surface, reqwest::Method::POST, "/peers", Some(&body))?;
+        }
+    }
     // Set once the connector has said that the deposit this command sent confirmed.
     let mut deposit_confirmed = false;
     // However a repeat then fails, the deposit is on chain and the same command finds it.
@@ -731,7 +806,7 @@ pub fn peer_add_on(surface: &Surface, add: &PeerAdd) -> Result<Peered, Error> {
                     ..failed(
                         ErrorCode::PeerFailed,
                         format!(
-                            "This connector and the other settle on more than one chain \
+                            "This connector and the other settle on more than one network \
                              ({chains}). Make the peering again with `--chain` naming one. {}",
                             refusal(status, &text)
                         ),
@@ -2328,6 +2403,7 @@ mod tests {
         STALE_READ, UNREAD, UNREAD_TIMEOUT,
     };
     use super::{history_report, land_report, parse_packet_counts, PacketCounts};
+    use super::{Networks, Settles};
     use crate::cli::Chain;
     use crate::outcome::ErrorCode;
     use crate::profile::Profile;
@@ -2370,6 +2446,10 @@ mod tests {
             held: None,
             plaintext_peers: true,
             gas: None,
+            networks: Networks {
+                evm: Settles::On("eip155:84532".to_owned()),
+                solana: Settles::On("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1".to_owned()),
+            },
         }
     }
 
@@ -2657,7 +2737,8 @@ mod tests {
         (
             400,
             format!(
-                "this connector and http://x/ilp{AMBIGUOUS_CHAIN_LIST}evm, solana{AMBIGUOUS_CHAIN}"
+                "this connector and http://x/ilp{AMBIGUOUS_CHAIN_LIST}eip155:84532, \
+                 solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1{AMBIGUOUS_CHAIN}"
             ),
         )
     }
@@ -2671,9 +2752,15 @@ mod tests {
         };
         assert_eq!(error.code, ErrorCode::PeerFailed);
         assert!(error.message.contains("--chain"), "{}", error.message);
-        assert!(error.message.contains("evm, solana"), "{}", error.message);
         assert!(
-            error.message.contains("name one as `chain`"),
+            error
+                .message
+                .contains("eip155:84532, solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("name one as `network`"),
             "{}",
             error.message
         );
@@ -2730,19 +2817,83 @@ mod tests {
         handle.join().expect("the request")
     }
 
+    /// The connector refuses `chain` by name (its ADR 0086): a peering is on one network.
     #[test]
-    fn a_chain_is_sent_as_named_and_not_at_all_otherwise() {
+    fn a_chain_is_sent_as_the_caip_2_network_this_node_settles_on_and_not_at_all_otherwise() {
         for (chain, expected) in [
-            (Some(Chain::Solana), Some("\"chain\":\"solana\"")),
-            (Some(Chain::Evm), Some("\"chain\":\"evm\"")),
+            (
+                Some(Chain::Solana),
+                Some("\"network\":\"solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1\""),
+            ),
+            (Some(Chain::Evm), Some("\"network\":\"eip155:84532\"")),
             (None, None),
         ] {
             let request = request_to_connector(&PeerAdd { chain, ..add() });
+            assert!(!request.contains("\"chain\""), "{request}");
             match expected {
                 Some(member) => assert!(request.contains(member), "{request}"),
-                None => assert!(!request.contains("\"chain\""), "{request}"),
+                None => assert!(!request.contains("\"network\""), "{request}"),
             }
         }
+    }
+
+    /// An agent key's surface knows no settings, and a sandbox's Solana cluster has no fixed
+    /// genesis: the connector's own list of the networks on offer names the chain's.
+    #[test]
+    fn a_chain_whose_network_is_not_known_is_named_from_the_connectors_refusal() {
+        let home = tempfile::tempdir().expect("a directory");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in [ambiguous(), found()] {
+                let (mut stream, _) = listener.accept().expect("a connection");
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).expect("a request");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                requests.push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+            }
+            requests
+        });
+        let surface = Surface {
+            networks: Networks::default(),
+            ..surface(home.path(), url)
+        };
+        let chain = Some(Chain::Solana);
+        peer_add_on(&surface, &PeerAdd { chain, ..add() }).expect("peered");
+        let requests = handle.join().expect("the requests");
+        assert!(!requests[0].contains("\"network\""), "{}", requests[0]);
+        assert!(
+            requests[1].contains("\"network\":\"solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1\""),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[test]
+    fn a_chain_this_node_does_not_settle_on_is_refused_before_anything_is_sent() {
+        let home = tempfile::tempdir().expect("a directory");
+        let (url, seen) = connector(vec![found()]);
+        let surface = Surface {
+            networks: Networks {
+                evm: Settles::On("eip155:84532".to_owned()),
+                solana: Settles::Nowhere,
+            },
+            ..surface(home.path(), url)
+        };
+        let chain = Some(Chain::Solana);
+        let Err(error) = peer_add_on(&surface, &PeerAdd { chain, ..add() }) else {
+            panic!("the peering was made");
+        };
+        assert_eq!(error.code, ErrorCode::PeerFailed);
+        assert!(error.message.contains("solana"), "{}", error.message);
+        assert!(crate::spending::failed_before_paying(&error));
+        assert_eq!(seen.try_iter().count(), 0);
     }
 
     #[test]

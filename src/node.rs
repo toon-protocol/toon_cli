@@ -570,6 +570,24 @@ impl ToonApp {
         connector_address(&self.segment)
     }
 
+    /// The CAIP-2 networks the TOON app's connector settles on, which a peering names one of.
+    pub fn networks(&self) -> crate::operator::Networks {
+        use crate::operator::Settles;
+        crate::operator::Networks {
+            evm: self.evm.as_ref().map_or(Settles::Nowhere, |evm| {
+                Settles::On(format!("eip155:{}", evm.chain_id))
+            }),
+            solana: self.solana.as_ref().map_or(Settles::Nowhere, |solana| {
+                SOLANA_CLUSTERS
+                    .iter()
+                    .find(|(mint, _)| *mint == solana.token)
+                    .map_or(Settles::Unnamed, |(_, genesis)| {
+                        Settles::On(format!("solana:{genesis}"))
+                    })
+            }),
+        }
+    }
+
     /// The prefix of the relay's paid write: its route if it has a relay, else where the
     /// route would be.
     pub fn relay_prefix(&self) -> String {
@@ -1779,6 +1797,30 @@ mod render_tests {
 
     fn at(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[test]
+    fn a_toon_app_names_the_caip_2_network_of_each_chain_it_settles_on() {
+        use crate::operator::Settles;
+        let devnet = ToonApp {
+            evm: Some(crate::profile::Profile::Devnet.evm()),
+            solana: Some(crate::profile::Profile::Devnet.solana()),
+            ..app("relay", clearnet())
+        };
+        let networks = devnet.networks();
+        assert_eq!(networks.evm, Settles::On("eip155:84532".into()));
+        assert_eq!(
+            networks.solana,
+            Settles::On("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1".into())
+        );
+        // A sandbox's Solana cluster has a genesis of its own each time it starts.
+        let sandbox = ToonApp {
+            solana: Some(crate::profile::Profile::Sandbox.solana()),
+            ..app("relay", clearnet())
+        };
+        let networks = sandbox.networks();
+        assert_eq!(networks.evm, Settles::Nowhere);
+        assert_eq!(networks.solana, Settles::Unnamed);
     }
 
     fn overlay() -> Overlay {
