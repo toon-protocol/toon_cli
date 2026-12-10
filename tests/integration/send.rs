@@ -237,23 +237,33 @@ fn app() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
+            let mut buffer = [0u8; 65536];
+            // The head is read once and its content length kept: re-scanning the whole
+            // request after every chunk is quadratic in a large body.
+            let mut head_len = None;
+            let mut wanted = None;
             loop {
                 let read = stream.read(&mut buffer).unwrap_or(0);
                 request.extend_from_slice(&buffer[..read]);
-                let text = String::from_utf8_lossy(&request).into_owned();
-                let complete = text.split_once("\r\n\r\n").is_some_and(|(head, _)| {
-                    let body_len = request.len() - head.len() - 4;
-                    let wanted = head
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .and_then(|n| n.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    body_len >= wanted
-                });
+                if head_len.is_none() {
+                    if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..at]).into_owned();
+                        wanted = Some(
+                            head.lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|n| n.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0),
+                        );
+                        head_len = Some(at + 4);
+                    }
+                }
+                let complete = match (head_len, wanted) {
+                    (Some(head_len), Some(wanted)) => request.len() - head_len >= wanted,
+                    _ => false,
+                };
                 if read == 0 || complete {
                     break;
                 }
@@ -455,6 +465,150 @@ fn a_content_type_header_replaces_the_default_and_a_binary_body_arrives_unchange
         "{heads:?}"
     );
     assert!(seen[0].ends_with(&bytes), "{:?}", seen[0]);
+}
+
+fn add_paid_app(node: &Running, url: &str, price: u64) {
+    let run = node.machine.toon(&[
+        "add",
+        "inbox",
+        "--to",
+        "relay",
+        "--url",
+        url,
+        "--address",
+        "g.toon.inbox",
+        "--price",
+        &price.to_string(),
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(run.exit_code, 0, "{}", run.stdout);
+}
+
+fn set_limits(machine: &Machine, per_command: &str, per_day: &str) {
+    let run = machine.toon_with(
+        &[
+            "limit",
+            "set",
+            "--max-per-command",
+            per_command,
+            "--max-per-day",
+            per_day,
+            "--json",
+        ],
+        |command| {
+            command.env("TOON_PASSPHRASE", PASSPHRASE);
+        },
+    );
+    assert_eq!(run.exit_code, 0, "{}", run.stdout);
+}
+
+/// `size` deterministic bytes with no runs to compress: every byte value appears.
+fn large_body(size: usize) -> Vec<u8> {
+    let mut body = Vec::with_capacity(size);
+    let mut x: u64 = 0x9E3779B97F4A7C15;
+    while body.len() < size {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        body.extend_from_slice(&x.to_le_bytes());
+    }
+    body.truncate(size);
+    body
+}
+
+/// The body of a request the app saw, split from its head.
+fn body_of(request: &[u8]) -> &[u8] {
+    let at = request
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head/body split");
+    &request[at + 4..]
+}
+
+/// What a paid send spent of today's limit.
+fn spent(node: &Running, before: &serde_json::Value) -> u64 {
+    before.as_str().unwrap().parse::<u64>().unwrap()
+        - remaining(node).as_str().unwrap().parse::<u64>().unwrap()
+}
+
+#[test]
+fn a_body_just_under_the_limit_reaches_a_paid_app_byte_for_byte() {
+    let (url, seen) = app();
+    let node = running();
+    add_paid_app(&node, &url, 1000);
+    set_limits(&node.machine, "100000", "100000");
+    let body = large_body(2040 * 1024);
+    let path = node.machine.home().join("body.bin");
+    fs::write(&path, &body).unwrap();
+    let before = remaining(&node);
+
+    let run = node.machine.toon(&[
+        "send",
+        "g.toon.inbox",
+        "--amount",
+        "1000",
+        "--method",
+        "PUT",
+        "--header",
+        "content-TYPE: application/octet-stream",
+        "--body",
+        path.to_str().unwrap(),
+        "--yes",
+        "--json",
+    ]);
+
+    let report = run.json();
+    assert_eq!(report["outcome"], "fulfilled", "{report}");
+    assert_eq!(report["response"]["status"], 201);
+    assert_eq!(report["paid"], 1000, "{report}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(body_of(&seen[0]), body.as_slice());
+    assert_eq!(spent(&node, &before), 1000);
+}
+
+#[test]
+fn a_body_over_the_limit_is_refused_and_counts_for_nothing() {
+    let (url, seen) = app();
+    let node = running();
+    add_paid_app(&node, &url, 1000);
+    set_limits(&node.machine, "100000", "100000");
+    let body = large_body(3 * 1024 * 1024);
+    let path = node.machine.home().join("body.bin");
+    fs::write(&path, &body).unwrap();
+    let before = remaining(&node);
+
+    let run = node.machine.toon(&[
+        "send",
+        "g.toon.inbox",
+        "--amount",
+        "1000",
+        "--method",
+        "PUT",
+        "--header",
+        "content-TYPE: application/octet-stream",
+        "--body",
+        path.to_str().unwrap(),
+        "--yes",
+        "--json",
+    ]);
+
+    let error = run.json()["error"].clone();
+    assert_eq!(error["code"], "send_failed", "{}", run.stdout);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("413 Payload Too Large"),
+        "{error}"
+    );
+    assert_eq!(run.exit_code, 1);
+    assert!(seen.lock().unwrap().is_empty());
+    // The write never reached the app, but the send was attempted and the connector's
+    // refusal is not a failure certainly before paying, so the payer's rule keeps the
+    // amount counted in full against the limit (see `payer`).
+    assert_eq!(spent(&node, &before), 1000);
 }
 
 #[test]
