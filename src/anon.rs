@@ -35,6 +35,7 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::outcome::{Error, ErrorCode};
 use crate::overlay::{self, Edge};
+use crate::ports::Passing;
 
 /// The release of `anon` that is run. Moving it means changing the checksums with it.
 pub const VERSION: &str = "0.4.10.2";
@@ -140,13 +141,15 @@ fn start(dir: &Path, agreed: bool) -> Result<Anon, Error> {
         }
         None => {
             let binary = install(dir)?;
-            let (mut child, socks) = spawn(dir, &binary)?;
+            let (mut child, socks, claim) = spawn(dir, &binary)?;
             if let Err(error) = wait_bootstrapped(dir, Some(&mut child)) {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = fs::remove_file(dir.join("daemon"));
                 return Err(error);
             }
+            // The daemon has bound the SOCKS port by now, so the claim can go.
+            drop(claim);
             socks
         }
     };
@@ -328,12 +331,14 @@ fn extract(bytes: &[u8], target: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Write the daemon's configuration and start it, detached from this process.
-fn spawn(dir: &Path, binary: &Path) -> Result<(Child, SocketAddr), Error> {
+/// Write the daemon's configuration and start it, detached from this process. The claim
+/// on the SOCKS port is returned with it, held until the daemon has bound the port: two
+/// supervisors starting at the same moment must not be given the same one.
+fn spawn(dir: &Path, binary: &Path) -> Result<(Child, SocketAddr, Passing), Error> {
     // The daemon binds the port later, so it is one the system does not hand out by itself.
-    let port = crate::ports::passing(&Ipv4Addr::LOCALHOST.to_string())
-        .map_err(|error| unavailable(&format!("no port for the proxy: {error}")))?
-        .port;
+    let passing = crate::ports::passing(&Ipv4Addr::LOCALHOST.to_string())
+        .map_err(|error| unavailable(&format!("no port for the proxy: {error}")))?;
+    let port = passing.port;
     let services = dir.join("services.d");
     fs::create_dir_all(&services).map_err(|error| io_error(&services, error))?;
     let log = dir.join("anon.log");
@@ -356,7 +361,11 @@ fn spawn(dir: &Path, binary: &Path) -> Result<(Child, SocketAddr), Error> {
         format!("{} {port}\n", child.id()).as_bytes(),
         0o600,
     )?;
-    Ok((child, SocketAddr::from((Ipv4Addr::LOCALHOST, port))))
+    Ok((
+        child,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        passing,
+    ))
 }
 
 /// The daemon's configuration. It listens for SOCKS on loopback only, has no control
@@ -681,6 +690,30 @@ mod tests {
         edge.withdraw(4).unwrap();
         assert!(!edge.service(4).exists());
         assert!(!dir.path().join("4").exists());
+    }
+
+    #[test]
+    fn the_daemons_proxy_port_stays_claimed_until_the_daemon_binds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub-daemon");
+        fs::write(&stub, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut child, socks, claim) = spawn(dir.path(), &stub).unwrap();
+        // The claim `spawn` took on the SOCKS port must still be held: nobody else
+        // may take the port before the daemon binds it.
+        let claimed = std::net::UdpSocket::bind(socks).is_err();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            claimed,
+            "the SOCKS port {socks} is unclaimed right after spawn"
+        );
+        // Once the claim is let go, the port is free again.
+        drop(claim);
+        assert!(
+            std::net::UdpSocket::bind(socks).is_ok(),
+            "the SOCKS port {socks} stays claimed after the claim is dropped"
+        );
     }
 
     /// Run by hand against the real network: `cargo test anon_meets_the_contract --
