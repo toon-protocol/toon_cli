@@ -19,19 +19,19 @@ const SUBSCRIBE: &str = "g.toon.subscribe";
 /// What the priced app of the single-node tests charges.
 const APP_PRICE: u64 = 500;
 
-struct Node {
-    machine: Machine,
+pub(crate) struct Node {
+    pub(crate) machine: Machine,
     _up: Foreground,
 }
 
 impl Node {
-    fn toon(&self, args: &[&str]) -> Run {
+    pub(crate) fn toon(&self, args: &[&str]) -> Run {
         self.machine.toon_with(args, |command| {
             command.env("TOON_PASSPHRASE", support::PASSPHRASE);
         })
     }
 
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         for _ in 0..100 {
             let status = self.machine.toon(&["status", "--json"]).json();
             if let Some(address) =
@@ -44,7 +44,7 @@ impl Node {
         panic!("the connector has no address");
     }
 
-    fn remaining(&self) -> u128 {
+    pub(crate) fn remaining(&self) -> u128 {
         self.toon(&["limit", "show", "--json"]).json()["limits"]["remaining_today"]
             .as_str()
             .expect("remaining_today")
@@ -53,7 +53,7 @@ impl Node {
     }
 
     /// What the watermarks of the outbound channels add up to, as `toon channel list` shows.
-    fn outbound_watermark(&self) -> u128 {
+    pub(crate) fn outbound_watermark(&self) -> u128 {
         let list = self.toon(&["channel", "list", "--json"]).json();
         list["channels"]
             .as_array()
@@ -441,7 +441,7 @@ fn forward(listener: TcpListener, target: SocketAddr) {
     });
 }
 
-fn node_on(chain: &AnvilChain) -> Node {
+pub(crate) fn node_on(chain: &AnvilChain) -> Node {
     node_with(chain, None)
 }
 
@@ -482,7 +482,7 @@ fn node_with(chain: &AnvilChain, names: Option<&str>) -> Node {
     Node { machine, _up: up }
 }
 
-fn peer_with(from: &Node, to: &Node, id: &str) {
+pub(crate) fn peer_with(from: &Node, to: &Node, id: &str) {
     peer_with_fee(from, to, id, 0);
 }
 

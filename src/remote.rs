@@ -222,6 +222,11 @@ fn order(key: &KeyFile, name: &str, body: &Value, patience: Duration) -> Result<
     } else {
         body.to_string()
     };
+    // The supervisor answers an order over its limit with 413 without reading it, and may
+    // close the connection on what is still being written: refused here, the reason is stated.
+    if text.len() > crate::order::LIMIT {
+        return Err(too_large(text.len()));
+    }
     let unreachable = |error: reqwest::Error| {
         failed(
             ErrorCode::NotRunning,
@@ -273,6 +278,9 @@ fn order(key: &KeyFile, name: &str, body: &Value, patience: Duration) -> Result<
     if (200..300).contains(&status) {
         return Ok(answer);
     }
+    if status == 413 {
+        return Err(too_large(text.len()));
+    }
     let code = answer["error"]["code"].as_str().unwrap_or("refused");
     let message = answer["error"]["message"]
         .as_str()
@@ -284,6 +292,23 @@ fn order(key: &KeyFile, name: &str, body: &Value, patience: Duration) -> Result<
             format!("The supervisor refused the order with {status} ({code}): {message}"),
         )
     })
+}
+
+/// An order of `len` bytes, over what the supervisor reads. Nothing was done with it.
+fn too_large(len: usize) -> Error {
+    Error {
+        nothing_sent: true,
+        ..failed(
+            ErrorCode::Usage,
+            format!(
+                "The order is too large for the supervisor: it is {len} bytes, and the \
+                 supervisor reads an order of up to 2 MiB ({} bytes). Nothing was signed, sent \
+                 or paid. Give less in one command: shorter content or tags. A part of a file \
+                 carried as base64 in a tag fits at up to 1,500,000 bytes of the file.",
+                crate::order::LIMIT
+            ),
+        )
+    }
 }
 
 fn status(key: &KeyFile) -> Result<Report, Error> {
@@ -760,14 +785,21 @@ pub fn run(path: &Path, app: Option<&str>, command: Command) -> Result<Report, E
                     kind,
                     content,
                     tags,
+                    tags_file,
                 },
-        } => event_sign(&KeyFile::load(path)?, kind, &content, &tags),
+        } => event_sign(
+            &KeyFile::load(path)?,
+            kind,
+            &content,
+            &crate::event::tags_given(tags, tags_file.as_deref())?,
+        ),
         Command::Event {
             command:
                 EventCommand::Publish {
                     kind,
                     content,
                     tags,
+                    tags_file,
                     amount,
                     relay: None,
                     yes: _,
@@ -775,7 +807,11 @@ pub fn run(path: &Path, app: Option<&str>, command: Command) -> Result<Report, E
         } => event_publish(
             &KeyFile::load(path)?,
             app,
-            (kind, &content, &tags),
+            (
+                kind,
+                &content,
+                &crate::event::tags_given(tags, tags_file.as_deref())?,
+            ),
             amount.unwrap_or(0),
         ),
         Command::Message {
