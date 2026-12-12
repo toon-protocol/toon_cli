@@ -53,12 +53,14 @@ const PASSTHROUGH_KEYS = [
  * The subset of {@link PASSTHROUGH_KEYS} that is set on the host, as a
  * `Record<string, string>` suitable for `docker({ env })`. Undefined vars are
  * omitted (never emitted as `KEY=undefined`) so the local `.sandcastle/.env`
- * path is not overridden with empties.
+ * path is not overridden with empties. A whitespace-only value is a blank
+ * secret, not a credential, so it is omitted the same way instead of
+ * clobbering the `.sandcastle/.env` value with blanks.
  */
 export function sandboxSecrets(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of PASSTHROUGH_KEYS) {
-    const value = process.env[key];
+    const value = process.env[key]?.trim();
     if (value) env[key] = value;
   }
   return env;
