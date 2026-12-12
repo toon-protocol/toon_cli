@@ -358,8 +358,28 @@ pub fn followed_keys(home: &Path) -> Result<Vec<String>, Error> {
     let identity = public_key(&*agent_secret(home)?)?;
     let filter = json!({ "kinds": [3], "authors": [identity] });
     let events = fetch(&Egress::of(home)?, &format!("ws://{address}"), &filter)?;
+    let keys = followed_keys_from(&events, &identity);
+    if keys.is_empty() {
+        return Err(Error {
+            nothing_sent: false,
+            unanswered: None,
+            code: ErrorCode::NoFollowList,
+            message: "The agent node's own relay holds no follow list of the agent identity, or \
+                      one with no keys: publish a kind 3 event with `p` tags."
+                .into(),
+        });
+    }
+    Ok(keys)
+}
+
+/// The `p` tags of the newest kind 3 event in `events` that `identity` signed. What a
+/// relay answers a `REQ` with is the relay's word for it: an event that is not signed
+/// by the identity, or not signed at all, is not the agent's follow list however new
+/// it claims to be, so it does not count here.
+fn followed_keys_from(events: &[Value], identity: &str) -> Vec<String> {
     let mut keys: Vec<String> = events
         .iter()
+        .filter(|event| event["kind"] == 3 && event["pubkey"] == identity && verify(event).is_ok())
         // The newest; of two at the same second, the lower id, as NIP-01 keeps.
         .max_by(|one, other| {
             let at = |event: &Value| event["created_at"].as_u64().unwrap_or(0);
@@ -378,17 +398,7 @@ pub fn followed_keys(home: &Path) -> Result<Vec<String>, Error> {
         .collect();
     keys.sort();
     keys.dedup();
-    if keys.is_empty() {
-        return Err(Error {
-            nothing_sent: false,
-            unanswered: None,
-            code: ErrorCode::NoFollowList,
-            message: "The agent node's own relay holds no follow list of the agent identity, or \
-                      one with no keys: publish a kind 3 event with `p` tags."
-                .into(),
-        });
-    }
-    Ok(keys)
+    keys
 }
 
 /// `filter`, a JSON object or none, with `authors` set to the keys the agent follows.
@@ -846,5 +856,31 @@ mod tests {
         assert!(parse_tags(r#"[[]]"#).is_err());
         assert!(parse_tags(r#"[[1]]"#).is_err());
         assert!(parse_tags("nope").is_err());
+    }
+
+    #[test]
+    fn a_follow_list_the_identity_did_not_sign_is_not_the_agents() {
+        let secret = [7u8; 32];
+        let identity = public_key(&secret).unwrap();
+        let followed = "aa".repeat(32);
+        let signed = sign(&secret, 1_700_000_000, 3, json!([["p", followed]]), "").unwrap();
+        // Newer, and naming the identity as its author, but not signed by it: its id
+        // and signature are the signed event's, over other tags and another time.
+        let mut forged = signed.clone();
+        forged["created_at"] = json!(1_800_000_000);
+        forged["tags"] = json!([["p", "bb".repeat(32)]]);
+        // Signed, and newer still, but by somebody else.
+        let other = sign(
+            &[8u8; 32],
+            1_900_000_000,
+            3,
+            json!([["p", "cc".repeat(32)]]),
+            "",
+        )
+        .unwrap();
+
+        let keys = followed_keys_from(&[forged, other, signed], &identity);
+
+        assert_eq!(keys, vec![followed]);
     }
 }
