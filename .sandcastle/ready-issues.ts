@@ -26,6 +26,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 
 const READY_LABEL = 'ready-for-agent';
 
@@ -75,11 +76,26 @@ function facts(number: number): IssueFacts {
   return JSON.parse(out) as IssueFacts;
 }
 
-/** Issue numbers referenced under a `## Blocked by` heading, up to the next heading. */
-function blockersInBody(body: string): number[] {
+/**
+ * Issue numbers referenced under a `## Blocked by` heading, up to the next heading.
+ * A blocker may be written as a bare `#N`, as `owner/repo#N`, or as a plain
+ * issue URL (what copying an issue link produces); the qualified and URL forms
+ * count only when they name this repository. Other repositories' issues never
+ * block this one, so they are ignored rather than looked up locally.
+ */
+export function blockersInBody(body: string, slug: string = `${owner}/${repo}`): number[] {
   const section = /^##\s+Blocked by\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/im.exec(body);
   if (!section) return [];
-  return [...section[1]!.matchAll(/(?<![\w/])#(\d+)\b/g)].map((m) => Number(m[1]));
+  const text = section[1]!;
+  const escaped = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hits: [number, number][] = [];
+  for (const m of text.matchAll(/(?<![\w/])#(\d+)\b/g)) hits.push([m.index, Number(m[1])]);
+  for (const m of text.matchAll(new RegExp(`(?<![\\w/.-])${escaped}#([0-9]+)\\b`, 'gi')))
+    hits.push([m.index, Number(m[1])]);
+  for (const m of text.matchAll(new RegExp(`https?://github\\.com/${escaped}/issues/([0-9]+)\\b`, 'gi')))
+    hits.push([m.index, Number(m[1])]);
+  hits.sort((a, b) => a[0] - b[0]);
+  return [...new Set(hits.map(([, n]) => n))];
 }
 
 function isOpen(number: number): boolean {
@@ -162,4 +178,4 @@ function main() {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `issues=${json}\n`);
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
