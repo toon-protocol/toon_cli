@@ -225,6 +225,9 @@ fn tag<'a>(event: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 /// The current revision: the greatest `created_at`, and of two the same, the lower id.
+/// Only a revision the author signed counts: what the relay answers is its word for it,
+/// and an unsigned one naming the author would otherwise set the title the publish is
+/// held to and the time the next revision is made at.
 fn current_revision<'a>(events: &'a [Value], author: &str, identifier: &str) -> Option<&'a Value> {
     events
         .iter()
@@ -232,6 +235,7 @@ fn current_revision<'a>(events: &'a [Value], author: &str, identifier: &str) -> 
             event["kind"] == DRAFT_KIND
                 && event["pubkey"] == author
                 && tag(event, "d") == Some(identifier)
+                && event::verify(event).is_ok()
         })
         .min_by(|a, b| {
             let created = |event: &Value| event["created_at"].as_u64().unwrap_or(0);
@@ -295,7 +299,12 @@ pub fn publish(
                 draft.identifier
             )));
         }
-        created_at = created_at.max(revision["created_at"].as_u64().unwrap_or(0) + 1);
+        created_at = created_at.max(
+            revision["created_at"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
     }
     let signed = event::sign(
         &secret,
@@ -361,13 +370,56 @@ mod tests {
 
     #[test]
     fn the_current_revision_is_the_newest_and_of_a_tie_the_lowest_id() {
-        let revision = |id: &str, created_at: u64| {
-            json!({ "id": id, "pubkey": "a", "kind": DRAFT_KIND, "created_at": created_at,
-                    "tags": [["d", "x"]] })
+        let secret = [7u8; 32];
+        let author = event::public_key(&secret).unwrap();
+        let revision = |created_at: u64, title: &str| {
+            event::sign(
+                &secret,
+                created_at,
+                DRAFT_KIND,
+                json!([["d", "x"], ["title", title]]),
+                "draft",
+            )
+            .unwrap()
         };
-        let events = [revision("b", 5), revision("c", 7), revision("a", 7)];
-        let current = current_revision(&events, "a", "x").unwrap();
-        assert_eq!(current["id"], "a");
-        assert!(current_revision(&events, "z", "x").is_none());
+        let (older, tied_a, tied_b) =
+            (revision(5, "one"), revision(7, "two"), revision(7, "three"));
+        let lowest = [
+            tied_a["id"].as_str().unwrap(),
+            tied_b["id"].as_str().unwrap(),
+        ]
+        .into_iter()
+        .min()
+        .unwrap()
+        .to_owned();
+        let events = [older, tied_a, tied_b];
+        let current = current_revision(&events, &author, "x").unwrap();
+        assert_eq!(current["id"], lowest);
+        assert!(current_revision(&events, &"z".repeat(64), "x").is_none());
+    }
+
+    #[test]
+    fn a_revision_the_author_did_not_sign_is_not_the_current_one() {
+        let secret = [7u8; 32];
+        let author = event::public_key(&secret).unwrap();
+        let signed = event::sign(
+            &secret,
+            5,
+            DRAFT_KIND,
+            json!([["d", "x"], ["title", "mine"]]),
+            "draft",
+        )
+        .unwrap();
+        // Newer than anything, and naming the author, but not signed by them: what a
+        // relay answers is its word for it, and this one's title and time are not the
+        // author's to be held to.
+        let mut forged = signed.clone();
+        forged["created_at"] = json!(u64::MAX);
+        forged["tags"] = json!([["d", "x"], ["title", "not mine"]]);
+
+        let events = [forged, signed.clone()];
+        let current = current_revision(&events, &author, "x").unwrap();
+        assert_eq!(current["created_at"], 5);
+        assert_eq!(tag(current, "title"), Some("mine"));
     }
 }
