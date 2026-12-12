@@ -121,12 +121,32 @@ jobs:
       # A PR opened with the App token (unlike GITHUB_TOKEN) triggers ci.yml. This
       # token expires after an hour, so the runner mints a fresh one before each
       # push from APP_ID and APP_PRIVATE_KEY (toon-protocol/connector#462).
+      # This token stays on the host: the runner's own `gh` calls use it. Scope it to
+      # this repository (the action's default with no owner/repositories) and to the
+      # three permissions the runner uses, as mint-app-token.ts does for each push.
       - name: Generate GitHub App token
         id: app-token
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      # The token the agents hold. They work from issue text and comments, which anyone
+      # can write, so this one can read and write issues and nothing else: it cannot
+      # push, and it cannot open or edit a PR. The runner pushes with its own token.
+      # Pull requests: read only, because docs/agents/issue-tracker.md resolves a bare
+      # `#N` with `gh pr view` first; reading a public repository's PRs grants nothing new.
+      - name: Generate the sandbox's issues-only token
+        id: sandbox-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-issues: write
+          permission-pull-requests: read
 
       - name: Run the implement runner
         timeout-minutes: 170
@@ -134,9 +154,12 @@ jobs:
           SANDCASTLE_ISSUE_NUMBER: ${{ matrix.issue }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          # Host only: .sandcastle/sandbox-secrets.ts forwards just the two keys above.
+          # Host only. The sandbox gets SANDBOX_GH_TOKEN as its GH_TOKEN instead
+          # (.sandcastle/sandbox-secrets.ts), and the Claude token above.
+          SANDBOX_GH_TOKEN: ${{ steps.sandbox-token.outputs.token }}
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          # A new secret here must also join the redaction step's list below.
         run: .sandcastle/node_modules/.bin/tsx .sandcastle/agent-implement-issue.ts
 
       # Take the issue out of the queue so it doesn't retry on every sweep, and say
@@ -148,6 +171,7 @@ jobs:
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-issues: write
 
       - name: Move the issue to needs-triage
         if: failure()
@@ -169,6 +193,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SANDBOX_GH_TOKEN: ${{ steps.sandbox-token.outputs.token }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
         run: |
@@ -179,7 +204,8 @@ jobs:
 
           exact = sorted(
               (v for v in (os.environ.get(k, "") for k in
-                           ("GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "APP_PRIVATE_KEY"))
+                           ("GH_TOKEN", "SANDBOX_GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                            "APP_PRIVATE_KEY"))
                if v and len(v.strip()) >= 8),
               key=len, reverse=True,
           )

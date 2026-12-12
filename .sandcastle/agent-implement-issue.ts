@@ -19,7 +19,11 @@
 // Required env:
 //   SANDCASTLE_ISSUE_NUMBER   the issue to work
 //   CLAUDE_CODE_OAUTH_TOKEN   authenticates Claude Code in the sandbox
-//   GH_TOKEN                  App installation token (contents, PRs and issues: write)
+//   GH_TOKEN                  App installation token (contents, PRs and issues: write).
+//                             Host only: the runner's own `gh` calls use it.
+//   SANDBOX_GH_TOKEN          App installation token with issues: write alone. It
+//                             becomes GH_TOKEN inside the sandbox (sandbox-secrets.ts).
+//                             Required on Actions.
 //   APP_ID, APP_PRIVATE_KEY   optional. Used to mint a fresh token before each push,
 //                             because installation tokens expire after an hour (toon-protocol/connector#462).
 //                             Host only: they are never forwarded into the sandbox.
@@ -63,14 +67,12 @@ const issue = JSON.parse(
 const hooks = {
   sandbox: {
     onSandboxReady: [
-      // The engine sets git identity but no credential helper, so a bare `git push`
-      // would be unauthenticated. `gh auth setup-git` makes git read GH_TOKEN at
-      // push time and stores no token on disk. Guarded so local runs without a
-      // token still start.
+      // Drop the checkout action's auth header, so no credential from the host's
+      // checkout rides along in the container's git config. git needs no token in
+      // the sandbox: the repository is public, the sandbox's GH_TOKEN can only read
+      // and write issues, and the runner pushes with its own credential (pushBranch).
       {
-        command:
-          'if [ -n "$GH_TOKEN" ]; then gh auth setup-git; ' +
-          "git config --unset-all 'http.https://github.com/.extraheader' 2>/dev/null || true; fi",
+        command: "git config --unset-all 'http.https://github.com/.extraheader' 2>/dev/null || true",
       },
     ],
   },
@@ -83,8 +85,7 @@ const TOKEN_PATH = '/tmp/.sandcastle-push-token';
 
 // Git credential helper that reads the token from TOKEN_PATH. The empty
 // `credential.helper=` before it on the command line resets git's helper list, so
-// the helper `gh auth setup-git` installed (holding the token from container start)
-// is not consulted first. The token reaches the file over stdin, so it never
+// any helper configured earlier in the container is not consulted first. The token reaches the file over stdin, so it never
 // appears in argv or in a log line.
 const FRESH_CREDENTIAL_HELPER =
   `!f() { test "$1" = get && ` +
@@ -169,8 +170,8 @@ async function main() {
 
   const sandbox = await sandcastle.createSandbox({
     branch,
-    // Forwards CLAUDE_CODE_OAUTH_TOKEN and GH_TOKEN into the container (see
-    // ./sandbox-secrets.ts for why the engine would not otherwise).
+    // Forwards CLAUDE_CODE_OAUTH_TOKEN and the issues-only GH_TOKEN into the
+    // container (see ./sandbox-secrets.ts for why, and for which token).
     sandbox: docker({ env: sandboxSecrets() }),
     hooks,
   });
