@@ -80,14 +80,20 @@ pub fn passphrase() -> Result<Zeroizing<String>, Error> {
     Ok(passphrase)
 }
 
-fn derive_key(passphrase: &str, salt: &[u8], log_n: u8) -> Result<Zeroizing<[u8; 32]>, Error> {
+fn derive_key(
+    passphrase: &str,
+    salt: &[u8],
+    log_n: u8,
+    r: u32,
+    p: u32,
+) -> Result<Zeroizing<[u8; 32]>, Error> {
     let invalid = || {
         error(
             ErrorCode::KeystoreCorrupt,
             "The keystore's scrypt parameters are not valid.",
         )
     };
-    let params = scrypt::Params::new(log_n, R, P, 32).map_err(|_| invalid())?;
+    let params = scrypt::Params::new(log_n, r, p, 32).map_err(|_| invalid())?;
     let mut key = Zeroizing::new([0u8; 32]);
     scrypt::scrypt(passphrase.as_bytes(), salt, &params, key.as_mut_slice())
         .map_err(|_| invalid())?;
@@ -110,7 +116,7 @@ fn io(path: &Path, source: std::io::Error) -> Error {
 pub fn seal(passphrase: &str, plain: &[u8]) -> Result<Value, Error> {
     let salt = random::<16>()?;
     let nonce = random::<12>()?;
-    let key = derive_key(passphrase, &salt, LOG_N)?;
+    let key = derive_key(passphrase, &salt, LOG_N, R, P)?;
     let ciphertext = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key))
         .encrypt(&Nonce::from(nonce), plain)
         .map_err(|_| error(ErrorCode::Io, "The secret could not be encrypted."))?;
@@ -212,12 +218,24 @@ pub fn unseal(text: &str, passphrase: &str, file: &Path) -> Result<Vec<u8>, Erro
         .and_then(|n| u8::try_from(n).ok())
         .filter(|n| (1..=24).contains(n))
         .ok_or_else(corrupt)?;
+    // The parameters the document records, all of them: `r` and `p` were written but
+    // never read, so a keystore sealed after they change derived the wrong key and
+    // blamed the passphrase. Bounded, as `log_n` is, so a corrupt file cannot name
+    // work no keystore would ask for.
+    let parameter = |name: &str| {
+        document["kdf"][name]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=32).contains(n))
+            .ok_or_else(corrupt)
+    };
+    let (r, p) = (parameter("r")?, parameter("p")?);
     let salt = field("kdf", "salt")?;
     let nonce = field("cipher", "nonce")?;
     let ciphertext =
         hex::decode(document["ciphertext"].as_str().ok_or_else(corrupt)?).map_err(|_| corrupt())?;
     let nonce: [u8; 12] = nonce.try_into().map_err(|_| corrupt())?;
-    let key = derive_key(passphrase, &salt, log_n)?;
+    let key = derive_key(passphrase, &salt, log_n, r, p)?;
     let plain = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key))
         .decrypt(&Nonce::from(nonce), ciphertext.as_slice())
         .map_err(|_| {
@@ -227,4 +245,50 @@ pub fn unseal(text: &str, passphrase: &str, file: &Path) -> Result<Vec<u8>, Erro
             )
         })?;
     Ok(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A document sealed by hand with the scrypt parameters it records, cheap ones so the
+    /// test is quick, as a keystore written after the parameters changed would be.
+    fn sealed_with(log_n: u8, r: u32, p: u32) -> String {
+        let (salt, nonce) = ([7u8; 16], [9u8; 12]);
+        let params = scrypt::Params::new(log_n, r, p, 32).unwrap();
+        let mut key = [0u8; 32];
+        scrypt::scrypt(b"passphrase", &salt, &params, &mut key).unwrap();
+        let ciphertext = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key))
+            .encrypt(&Nonce::from(nonce), b"the mnemonic".as_slice())
+            .unwrap();
+        json!({
+            "version": 1,
+            "kdf": { "name": "scrypt", "log_n": log_n, "r": r, "p": p, "salt": hex::encode(salt) },
+            "cipher": { "name": "aes-256-gcm", "nonce": hex::encode(nonce) },
+            "ciphertext": hex::encode(ciphertext),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_keystore_is_opened_with_the_scrypt_parameters_it_records() {
+        // Not the parameters `seal` writes today: the file records its own, so that it
+        // can be read after they change.
+        let text = sealed_with(1, 2, 2);
+        let plain = unseal(&text, "passphrase", Path::new("keystore.json")).unwrap();
+        assert_eq!(plain, b"the mnemonic");
+    }
+
+    #[test]
+    fn a_keystore_without_its_scrypt_parameters_is_corrupt_not_a_wrong_passphrase() {
+        let mut document: Value = serde_json::from_str(&sealed_with(1, R, P)).unwrap();
+        document["kdf"].as_object_mut().unwrap().remove("r");
+        let error = unseal(
+            &document.to_string(),
+            "passphrase",
+            Path::new("keystore.json"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::KeystoreCorrupt);
+    }
 }
