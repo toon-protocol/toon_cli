@@ -73,11 +73,16 @@ pub fn naddr(text: &str) -> Option<Address> {
         let (&length, after) = after.split_first()?;
         let value = after.get(..usize::from(length))?;
         rest = &after[usize::from(length)..];
+        // The identifier, the author and the kind are singletons: an `naddr`
+        // that states one twice names two addresses at once, and which one a
+        // reader takes would depend on whether it keeps the first or the
+        // last. Relay hints are the one repeatable entry.
         match kind_of {
-            0 => identifier = Some(String::from_utf8(value.to_vec()).ok()?),
+            0 if identifier.is_none() => identifier = Some(String::from_utf8(value.to_vec()).ok()?),
             1 => relays.push(String::from_utf8(value.to_vec()).ok()?),
-            2 => author = Some(hex::encode(<[u8; 32]>::try_from(value).ok()?)),
-            3 => kind = Some(u32::from_be_bytes(value.try_into().ok()?)),
+            2 if author.is_none() => author = Some(hex::encode(<[u8; 32]>::try_from(value).ok()?)),
+            3 if kind.is_none() => kind = Some(u32::from_be_bytes(value.try_into().ok()?)),
+            0 | 2 | 3 => return None,
             _ => {}
         }
     }
@@ -166,5 +171,39 @@ mod tests {
         assert_eq!(naddr(&encode("npub", &author)), None);
         let broken = format!("{}q", &text[..text.len() - 1]);
         assert_eq!(naddr(&broken), None);
+    }
+
+    #[test]
+    fn an_naddr_that_states_a_singleton_twice_names_no_address() {
+        let author = [0xabu8; 32];
+        let other = [0xcdu8; 32];
+        let base = |extra: &[u8]| {
+            let mut tlv = vec![0, 5];
+            tlv.extend(b"basic");
+            tlv.extend([2, 32]);
+            tlv.extend(author);
+            tlv.extend([3, 4]);
+            tlv.extend(30432u32.to_be_bytes());
+            tlv.extend(extra);
+            encode("naddr", &tlv)
+        };
+        // A second author, a second identifier and a second kind are each
+        // refused, rather than silently replacing the first.
+        let mut second_author = vec![2, 32];
+        second_author.extend(other);
+        assert_eq!(naddr(&base(&second_author)), None);
+        assert_eq!(naddr(&base(&[0, 5, b'o', b't', b'h', b'e', b'r'])), None);
+        let mut second_kind = vec![3, 4];
+        second_kind.extend(1u32.to_be_bytes());
+        assert_eq!(naddr(&base(&second_kind)), None);
+        // Relay hints may repeat, as before.
+        let mut relays = vec![1, 4];
+        relays.extend(b"ws:a");
+        relays.extend([1, 4]);
+        relays.extend(b"ws:b");
+        assert_eq!(
+            naddr(&base(&relays)).map(|address| address.relays),
+            Some(vec!["ws:a".into(), "ws:b".into()])
+        );
     }
 }
