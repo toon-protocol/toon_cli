@@ -3,6 +3,7 @@
 //! Every connector answers `GET <connector>/ilp`, free and unauthenticated, with its
 //! self-description. Nothing is paid, so nothing is counted against the spending limit.
 
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,6 +13,18 @@ use crate::egress::Egress;
 use crate::outcome::{Error, ErrorCode, Exit, Report};
 
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The largest self-description read: routes and terms are a page of JSON, and
+/// the connector answering is whoever the URL names, so its answer is bounded
+/// before it is parsed rather than read whole however large it streams.
+const LARGEST: u64 = 1024 * 1024;
+
+/// `reader` whole, or `None` when it holds more than `LARGEST` bytes.
+fn read_capped(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader.take(LARGEST + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= LARGEST).then_some(bytes))
+}
 
 fn failed(message: String) -> Error {
     Error {
@@ -74,8 +87,14 @@ pub fn fetch(egress: &Egress, url: &str) -> Result<Value, Error> {
             "{url} answered {status}, not a self-description."
         )));
     }
-    let description: Value = response
-        .json()
+    let body = read_capped(response)
+        .map_err(|error| failed(format!("{url} did not answer a self-description: {error}.")))?
+        .ok_or_else(|| {
+            failed(format!(
+                "{url} answered more than {LARGEST} bytes, not a self-description."
+            ))
+        })?;
+    let description: Value = serde_json::from_slice(&body)
         .map_err(|error| failed(format!("{url} did not answer a self-description: {error}.")))?;
     // A self-description is an object that offers routes.
     if !description.is_object() || !description["routes"].is_array() {
@@ -168,4 +187,22 @@ fn render(url: &str, description: &Value) -> String {
     }
     out.truncate(out.trim_end().len());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_past_the_cap_is_not_read_whole() {
+        let small = read_capped(&b"{\"routes\":[]}"[..]).unwrap();
+        assert_eq!(small.as_deref(), Some(&b"{\"routes\":[]}"[..]));
+        let huge = vec![b' '; (LARGEST + 1) as usize];
+        assert_eq!(read_capped(&huge[..]).unwrap(), None);
+        let at_cap = vec![b' '; LARGEST as usize];
+        assert_eq!(
+            read_capped(&at_cap[..]).unwrap().map(|b| b.len()),
+            Some(LARGEST as usize)
+        );
+    }
 }
