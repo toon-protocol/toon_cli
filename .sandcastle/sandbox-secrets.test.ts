@@ -53,3 +53,35 @@ test('off Actions, an issues-only token written in .sandcastle/.env is used', ()
   assert.equal(sandboxSecrets(host, { SANDBOX_GH_TOKEN: 'github_pat_issues_only' }).GH_TOKEN, 'github_pat_issues_only');
   assert.equal(sandboxSecrets(host, { GH_TOKEN: 'github_pat_older_setup' }).GH_TOKEN, 'github_pat_older_setup');
 });
+
+test('on Actions, a whitespace-only issues-only token does not start the run', () => {
+  assert.throws(
+    () =>
+      sandboxSecrets({
+        GITHUB_ACTIONS: 'true',
+        CLAUDE_CODE_OAUTH_TOKEN: 'claude-credential',
+        SANDBOX_GH_TOKEN: '   ',
+      }),
+    /SANDBOX_GH_TOKEN is not set/
+  );
+});
+
+test('a whitespace-only CLAUDE_CODE_OAUTH_TOKEN is not forwarded blank', () => {
+  const env = sandboxSecrets(
+    { CLAUDE_CODE_OAUTH_TOKEN: ' \t ' },
+    { SANDBOX_GH_TOKEN: 'issues-only' }
+  );
+  assert.deepEqual(env, { GH_TOKEN: 'issues-only' });
+});
+
+test('padded real tokens are forwarded trimmed', () => {
+  const env = sandboxSecrets({
+    GITHUB_ACTIONS: 'true',
+    CLAUDE_CODE_OAUTH_TOKEN: '  claude-credential\n',
+    SANDBOX_GH_TOKEN: '\tissues-only  ',
+  });
+  assert.deepEqual(env, {
+    CLAUDE_CODE_OAUTH_TOKEN: 'claude-credential',
+    GH_TOKEN: 'issues-only',
+  });
+});
