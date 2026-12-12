@@ -105,9 +105,14 @@ export function sandboxSecrets(
   envFile: Record<string, string> = readSandcastleEnv()
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  if (host.CLAUDE_CODE_OAUTH_TOKEN) env.CLAUDE_CODE_OAUTH_TOKEN = host.CLAUDE_CODE_OAUTH_TOKEN;
-  if (host.SANDBOX_GH_TOKEN) {
-    env.GH_TOKEN = host.SANDBOX_GH_TOKEN;
+  // Trim before the truthiness checks: a whitespace-only token is truthy,
+  // so without this it would be forwarded blank instead of treated as
+  // absent (and a padded real token is forwarded trimmed).
+  const claudeToken = host.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+  if (claudeToken) env.CLAUDE_CODE_OAUTH_TOKEN = claudeToken;
+  const sandboxToken = host.SANDBOX_GH_TOKEN?.trim();
+  if (sandboxToken) {
+    env.GH_TOKEN = sandboxToken;
   } else if (host.GITHUB_ACTIONS === 'true') {
     throw new Error(
       'SANDBOX_GH_TOKEN is not set. The sandbox needs its own issues-only token ' +
@@ -116,7 +121,8 @@ export function sandboxSecrets(
   } else {
     // Only a value the developer wrote into .sandcastle/.env for the sandbox.
     // An empty string still overrides sandcastle's fallback to the shell's GH_TOKEN.
-    env.GH_TOKEN = envFile.SANDBOX_GH_TOKEN || envFile.GH_TOKEN || '';
+    env.GH_TOKEN =
+      envFile.SANDBOX_GH_TOKEN?.trim() || envFile.GH_TOKEN?.trim() || '';
   }
   return env;
 }
