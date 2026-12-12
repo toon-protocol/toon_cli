@@ -176,7 +176,11 @@ impl Kept {
             subscriber_key: value["subscriber_key"].as_str()?.to_owned(),
             filter: value["filter"].clone(),
             balance: value["balance"].as_u64()?,
-            broadcast_price: value["broadcast_price"].as_u64()?,
+            // As in `from_answer`: a price of 0 is no answer, and kept it would
+            // never read as exhausted.
+            broadcast_price: value["broadcast_price"]
+                .as_u64()
+                .filter(|price| *price > 0)?,
             read_at: value["read_at"].as_u64(),
         })
     }
@@ -221,10 +225,25 @@ pub fn load(home: &Path) -> Result<Vec<Kept>, Error> {
         code: ErrorCode::Io,
         message: format!("{}: {source}.", kept_path(home).display()),
     })?;
-    Ok(value["subscriptions"]
+    // A list that cannot be read whole is an error, not the part of it that can:
+    // what loads here is saved back by `subscriptions` and `keep`, so an entry
+    // quietly dropped on the way in is erased from the file on the way out, with
+    // the balance and filter it held.
+    let unreadable = || Error {
+        nothing_sent: false,
+        unanswered: None,
+        code: ErrorCode::Io,
+        message: format!(
+            "{} does not hold the subscriptions this version reads.",
+            kept_path(home).display()
+        ),
+    };
+    value["subscriptions"]
         .as_array()
-        .map(|kept| kept.iter().filter_map(Kept::from_json).collect())
-        .unwrap_or_default())
+        .ok_or_else(unreadable)?
+        .iter()
+        .map(|kept| Kept::from_json(kept).ok_or_else(unreadable))
+        .collect()
 }
 
 fn save(home: &Path, kept: &[Kept]) -> Result<(), Error> {
@@ -938,5 +957,50 @@ mod tests {
         assert_eq!(report.json["outcome"], "failed");
         assert_eq!(report.json["paid"], 20);
         assert_eq!(purse.remaining.get(), 210);
+    }
+    #[test]
+    fn a_malformed_kept_subscription_is_an_error_not_a_quiet_erasure() {
+        let home = tempfile::tempdir().unwrap();
+        let good = json!({
+            "relay": "wss://feed", "subscriber_key": KEY, "filter": {},
+            "balance": 40, "broadcast_price": 2, "read_at": 1,
+        });
+        // One entry the reader cannot make sense of, beside a good one. Read as
+        // "drop it", the next save — `subscriptions` saves what it loaded — writes
+        // the list back without it, and the balance and filter it held are gone.
+        let mut bad = good.clone();
+        bad["balance"] = json!("forty");
+        std::fs::write(
+            kept_path(home.path()),
+            json!({ "subscriptions": [good.clone(), bad] }).to_string(),
+        )
+        .unwrap();
+        assert!(load(home.path()).is_err());
+
+        // A broadcast price of 0 is no answer, as `from_answer` already holds: kept,
+        // it would never read as exhausted.
+        let mut free = good.clone();
+        free["broadcast_price"] = json!(0);
+        std::fs::write(
+            kept_path(home.path()),
+            json!({ "subscriptions": [free] }).to_string(),
+        )
+        .unwrap();
+        assert!(load(home.path()).is_err());
+
+        // And a file that is not the list at all is not an empty list to save over.
+        std::fs::write(
+            kept_path(home.path()),
+            json!({ "subscriptions": {} }).to_string(),
+        )
+        .unwrap();
+        assert!(load(home.path()).is_err());
+
+        std::fs::write(
+            kept_path(home.path()),
+            json!({ "subscriptions": [good] }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(load(home.path()).unwrap().len(), 1);
     }
 }
