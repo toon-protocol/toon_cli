@@ -128,21 +128,44 @@ function candidates(): number[] {
       throw new Error(`Expected an issue number, got ${JSON.stringify(only)}.`);
     return [Number(only)];
   }
-  const list = gh([
-    'issue',
-    'list',
-    '--state',
-    'open',
-    '--label',
-    READY_LABEL,
-    '--limit',
-    '200',
-    '--json',
-    'number',
-    '--jq',
-    '[.[].number]',
-  ]);
-  return JSON.parse(list) as number[];
+  // Paginate until exhausted: a single capped list would silently omit every
+  // ready issue past the cap, so it would never be evaluated or selected.
+  const numbers: number[] = [];
+  let after: string | null = null;
+  for (;;) {
+    const query = `query($owner:String!,$repo:String!,$label:String!,$after:String){
+      repository(owner:$owner,name:$repo){
+        issues(states:OPEN,labels:[$label],first:100,after:$after){
+          nodes{ number }
+          pageInfo{ hasNextPage endCursor }
+        }
+      }
+    }`;
+    const args = [
+      'api',
+      'graphql',
+      '-f',
+      `query=${query}`,
+      '-F',
+      `owner=${owner}`,
+      '-F',
+      `repo=${repo}`,
+      '-f',
+      `label=${READY_LABEL}`,
+      '--jq',
+      '.data.repository.issues',
+    ];
+    if (after !== null) args.push('-F', `after=${after}`);
+    const page = JSON.parse(gh(args)) as {
+      nodes: { number: number }[];
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+    };
+    numbers.push(...page.nodes.map((node) => node.number));
+    if (!page.pageInfo.hasNextPage) return numbers;
+    if (!page.pageInfo.endCursor)
+      throw new Error('ready-issues: candidate page has no end cursor to continue from.');
+    after = page.pageInfo.endCursor;
+  }
 }
 
 function main() {
