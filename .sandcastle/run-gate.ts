@@ -66,6 +66,7 @@ interface CiStep {
   run?: unknown;
   uses?: unknown;
   if?: unknown;
+  shell?: unknown;
   env?: unknown;
   'working-directory'?: unknown;
 }
@@ -91,6 +92,12 @@ export function gateFromCi(ciYaml: string | null): Gate {
   (jobs[jobName]?.steps ?? []).forEach((step, index) => {
     if (typeof step.run !== 'string') return; // `uses:` — setup, not a command
     const name = typeof step.name === 'string' ? step.name : `step ${index + 1}`;
+    if (step.shell !== undefined && step.shell !== 'bash') {
+      notes.push(
+        `Skipped "${name}": it sets \`shell: ${String(step.shell)}\`, and this runner runs steps under bash, so it cannot run that step faithfully.`
+      );
+      return;
+    }
     if (step.if !== undefined) {
       notes.push(`Skipped "${name}": it has an \`if:\` condition this runner cannot evaluate.`);
       return;
@@ -99,14 +106,22 @@ export function gateFromCi(ciYaml: string | null): Gate {
       notes.push(`Skipped "${name}": it uses a \${{ }} expression this runner cannot evaluate.`);
       return;
     }
-    let command = step.run.replace(/\n$/, '');
+    const run = step.run.replace(/\n$/, '');
+    // `cd`/`export` go on their own lines, not `&&`-joined to the first line:
+    // under `bash -e` a failing command that is not the last of an `&&` list
+    // does not exit, so `cd '<missing>' && first` + a second line used to
+    // skip only the first line and run the rest in the wrong directory,
+    // green. On its own line, a missing working-directory fails the step
+    // before any of it runs, as it does on GitHub Actions.
+    const prefix: string[] = [];
+    if (typeof step['working-directory'] === 'string') {
+      prefix.push(`cd ${shellQuote(step['working-directory'])}`);
+    }
     const env = Object.entries((step.env ?? {}) as Record<string, unknown>);
     if (env.length > 0) {
-      command = `export ${env.map(([k, v]) => `${k}=${shellQuote(String(v))}`).join(' ')} && ${command}`;
+      prefix.push(`export ${env.map(([k, v]) => `${k}=${shellQuote(String(v))}`).join(' ')}`);
     }
-    if (typeof step['working-directory'] === 'string') {
-      command = `cd ${shellQuote(step['working-directory'])} && ${command}`;
-    }
+    const command = [...prefix, run].join('\n');
     steps.push({ name, command });
   });
 
