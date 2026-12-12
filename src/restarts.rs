@@ -26,21 +26,26 @@ fn path(home: &Path) -> PathBuf {
 }
 
 fn load(home: &Path) -> BTreeMap<String, Vec<u64>> {
-    std::fs::read_to_string(path(home))
+    // One malformed entry is that entry's alone: read all-or-nothing, a
+    // single bad row reset every key's count to none, and the next
+    // `take` then wrote the reset over the file — a restart limit that
+    // a corrupt row switched off for every key at once.
+    let Some(value) = std::fs::read_to_string(path(home))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| {
-            value
-                .as_object()?
-                .iter()
-                .map(|(key, times)| {
-                    let times: Option<Vec<u64>> =
-                        times.as_array()?.iter().map(Value::as_u64).collect();
-                    Some((key.clone(), times?))
-                })
-                .collect()
+    else {
+        return BTreeMap::new();
+    };
+    let Some(entries) = value.as_object() else {
+        return BTreeMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(key, times)| {
+            let times: Option<Vec<u64>> = times.as_array()?.iter().map(Value::as_u64).collect();
+            Some((key.clone(), times?))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Count one restart for `key` at `now`, if it is under its limit. Otherwise nothing is
@@ -55,12 +60,12 @@ pub fn take(home: &Path, key: &Key, now: u64) -> Result<(), Error> {
     let mut all = load(home);
     // Only restarts still inside the hour.
     let mut times = all.remove(&key.public).unwrap_or_default();
-    times.retain(|at| at + WINDOW > now);
+    times.retain(|at| at.saturating_add(WINDOW) > now);
     let limit = usize::try_from(key.max_restarts).unwrap_or(usize::MAX);
     if times.len() >= limit {
         let message = match times.iter().min() {
             Some(oldest) if limit > 0 => {
-                let next = i64::try_from(oldest + WINDOW).unwrap_or(i64::MAX);
+                let next = i64::try_from(oldest.saturating_add(WINDOW)).unwrap_or(i64::MAX);
                 let when = chrono::DateTime::from_timestamp(next, 0)
                     .map_or_else(|| next.to_string(), |when| when.to_rfc3339());
                 format!(
@@ -83,7 +88,7 @@ pub fn take(home: &Path, key: &Key, now: u64) -> Result<(), Error> {
     }
     times.push(now);
     all.insert(key.public.clone(), times);
-    all.retain(|_, times| times.iter().any(|at| at + WINDOW > now));
+    all.retain(|_, times| times.iter().any(|at| at.saturating_add(WINDOW) > now));
     let value = json!(all);
     node::write(&path(home), format!("{value}\n").as_bytes(), 0o600)
 }
@@ -119,5 +124,29 @@ mod tests {
         );
         // An hour after the first, one more is allowed.
         take(home.path(), &key, 1_000_000 + WINDOW).expect("again");
+    }
+
+    #[test]
+    fn one_malformed_entry_does_not_reset_every_keys_count() {
+        let home = tempfile::tempdir().expect("a directory");
+        let key = key(2);
+        // This key is at its limit; another key's row is malformed.
+        std::fs::write(
+            path(home.path()),
+            format!(
+                "{{\"{}\": [1000000, 1000100], \"cd\": \"not times\"}}\n",
+                key.public
+            ),
+        )
+        .expect("the record");
+        let refused = take(home.path(), &key, 1_000_200).expect_err("at the limit");
+        assert_eq!(refused.code, ErrorCode::RateLimited);
+        // A third key's restart is counted without erasing this key's.
+        let mut other = key.clone();
+        other.public = "ef".repeat(32);
+        take(home.path(), &other, 1_000_200).expect("another key");
+        let kept = load(home.path());
+        assert_eq!(kept.get(&key.public), Some(&vec![1_000_000, 1_000_100]));
+        assert_eq!(kept.get(&other.public), Some(&vec![1_000_200]));
     }
 }
