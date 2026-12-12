@@ -149,6 +149,8 @@ mod tests {
             "ws://localhost:7100",
             "ws://127.0.0.1:7100/",
             "http://localhost",
+            // A backslash is a slash to the URL parser: this dials localhost.
+            r"http://localhost\@example.com/",
         ] {
             assert!(is_local_plain(local), "{local}");
         }
@@ -161,6 +163,10 @@ mod tests {
             "http://127.0.0.1@example.com/",
             "ws://abc.anyone:7100",
             "localhost:8545",
+            // ...and this dials example.com, with `@localhost` as its path.
+            r"http://example.com\@localhost/",
+            r"ws://example.com\@127.0.0.1/",
+            r"http://example.com\@[::1]/",
         ] {
             assert!(!is_local_plain(remote), "{remote}");
         }

@@ -118,7 +118,11 @@ pub fn is_local_plain(url: &str) -> bool {
     else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // A backslash ends the authority too: the URL parser a request is dialled
+    // with reads it as a slash in a special scheme, so in
+    // `http://example.com\@localhost/` the host is example.com and
+    // `@localhost` is path, not userinfo naming a local host.
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
     let authority = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
