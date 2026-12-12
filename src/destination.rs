@@ -45,6 +45,7 @@ fn key_of(text: &str) -> Result<[u8; 65], String> {
 
 fn present(value: Option<&str>, field: &str) -> Result<String, String> {
     value
+        .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| format!("no `{field}`"))
@@ -392,6 +393,37 @@ mod tests {
         for field in ["ilp_address", "connector_seal_key"] {
             assert!(order_reply(&without(&reply(), field)).is_none(), "{field}");
         }
+    }
+
+    #[test]
+    fn a_whitespace_only_field_names_no_destination() {
+        let mut blank = toon();
+        blank["ilp_address"] = json!("   ");
+        assert!(relay_document(&blank).unwrap_err().contains("ilp_address"));
+
+        let mut event = tip_event();
+        event["tags"][1][1] = json!("\t");
+        assert!(tip_route(&event).unwrap_err().contains("connector_url"));
+
+        let mut content: Value =
+            serde_json::from_str(profile_event()["content"].as_str().unwrap()).unwrap();
+        content["connector_url"] = json!(" ");
+        let event = json!({ "content": content.to_string() });
+        assert!(profile(&event).is_none());
+
+        let mut reply = reply();
+        reply["ilp_address"] = json!("  ");
+        assert!(order_reply(&reply).is_none());
+    }
+
+    #[test]
+    fn a_padded_field_is_read_as_the_value_it_pads() {
+        let mut padded = toon();
+        padded["ilp_address"] = json!(" g.far ");
+        padded["connector_url"] = json!(" http://far\n");
+        let (destination, _) = relay_document(&padded).unwrap();
+        assert_eq!(destination.ilp_address, "g.far");
+        assert_eq!(destination.connector_url, "http://far");
     }
 
     #[test]
