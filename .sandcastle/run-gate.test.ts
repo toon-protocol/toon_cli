@@ -42,7 +42,7 @@ test('a gate job in ci.yml becomes the gate: its run steps, in order', () => {
     [
       'npm ci',
       'npm run lint\nnpm test',
-      "cd 'web' && export CI='true' NAME='it'\\''s' && npm run build",
+      "cd 'web'\nexport CI='true' NAME='it'\\''s'\nnpm run build",
     ]
   );
   assert.equal(steps[0]!.name, 'Install');
@@ -120,4 +120,31 @@ test('a step stops at its first failing line', () => {
   const run = asTheSandboxRuns('false\necho reached');
   assert.notEqual(run.status, 0);
   assert.equal(run.stdout, '');
+});
+
+test('a step with a non-bash shell is skipped with a note, a bash step still runs', () => {
+  const { steps, notes } = gateFromCi(
+    'jobs:\n  gate:\n    steps:\n' +
+      '      - name: Python step\n        shell: python\n        run: print(1)\n' +
+      '      - name: Sh step\n        shell: sh\n        run: echo hi\n' +
+      '      - name: Bash step\n        shell: bash\n        run: echo hi\n' +
+      '      - name: Default step\n        run: echo bye\n'
+  );
+  assert.deepEqual(
+    steps.map((s) => s.name),
+    ['Bash step', 'Default step']
+  );
+  const text = notes.join('\n');
+  assert.match(text, /Python step.*shell: python/);
+  assert.match(text, /Sh step.*shell: sh/);
+});
+
+test('a multi-line step with a missing working-directory fails and runs none of its lines', () => {
+  const { steps } = gateFromCi(
+    'jobs:\n  gate:\n    steps:\n      - working-directory: no-such-dir\n        run: |\n          echo first-line\n          echo second-line\n'
+  );
+  assert.equal(steps.length, 1);
+  const run = asTheSandboxRuns(steps[0]!.command);
+  assert.notEqual(run.status, 0);
+  assert.doesNotMatch(run.stdout, /first-line|second-line/);
 });
