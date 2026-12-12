@@ -6,7 +6,7 @@
 //! the recipient. The seal's and the wrap's `created_at` are random, up to two days back,
 //! so that their times say nothing; the rumor keeps the real one.
 
-use k256::schnorr::{Signature, SigningKey, VerifyingKey};
+use k256::schnorr::SigningKey;
 use serde_json::{json, Value};
 
 use crate::event;
@@ -104,42 +104,6 @@ pub fn wrap(
     )?)
 }
 
-/// Whether `event` carries the id and the signature NIP-01 defines.
-fn is_signed(event: &Value) -> bool {
-    let text = |field: &str| event[field].as_str().map(str::to_owned);
-    let (Some(id), Some(pubkey), Some(content), Some(sig)) =
-        (text("id"), text("pubkey"), text("content"), text("sig"))
-    else {
-        return false;
-    };
-    let (Some(created_at), Some(kind)) = (event["created_at"].as_u64(), event["kind"].as_u64())
-    else {
-        return false;
-    };
-    let computed = event::event_id(&pubkey, created_at, kind, &event["tags"], &content);
-    if hex::encode(computed) != id {
-        return false;
-    }
-    let (Ok(key), Ok(signature)) = (
-        hex::decode(&pubkey)
-            .map_err(drop)
-            .and_then(|bytes| {
-                if bytes.len() == 32 {
-                    Ok(bytes)
-                } else {
-                    Err(())
-                }
-            })
-            .and_then(|bytes| VerifyingKey::from_bytes(&bytes).map_err(drop)),
-        hex::decode(&sig)
-            .map_err(drop)
-            .and_then(|bytes| Signature::try_from(bytes.as_slice()).map_err(drop)),
-    ) else {
-        return false;
-    };
-    key.verify_raw(&computed, &signature).is_ok()
-}
-
 /// What opening a wrap yields: the rumor, and the key that sealed it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Opened {
@@ -151,7 +115,7 @@ pub struct Opened {
 /// not signed as it says, a seal that is not a kind 13 with no tags, and a seal whose
 /// `pubkey` is not the rumor's, are refused.
 pub fn open(wrap: &Value, recipient: &[u8; 32]) -> Result<Opened, WrapError> {
-    if wrap["kind"] != WRAP || !is_signed(wrap) {
+    if wrap["kind"] != WRAP || event::verify(wrap).is_err() {
         return refuse("This is not a signed gift wrap.");
     }
     let content = |event: &Value| event["content"].as_str().unwrap_or_default().to_owned();
@@ -163,7 +127,7 @@ pub fn open(wrap: &Value, recipient: &[u8; 32]) -> Result<Opened, WrapError> {
     )?;
     let seal: Value =
         serde_json::from_str(&seal_text).map_err(|_| WrapError("The seal is not JSON.".into()))?;
-    if seal["kind"] != SEAL || !is_signed(&seal) {
+    if seal["kind"] != SEAL || event::verify(&seal).is_err() {
         return refuse("The wrap holds no signed seal.");
     }
     if seal["tags"].as_array().is_none_or(|tags| !tags.is_empty()) {
@@ -183,13 +147,27 @@ pub fn open(wrap: &Value, recipient: &[u8; 32]) -> Result<Opened, WrapError> {
     if rumor.get("sig").is_some_and(|sig| !sig.is_null()) {
         return refuse("The rumor is signed.");
     }
-    let id = event::event_id(
-        &sender,
-        rumor["created_at"].as_u64().unwrap_or(0),
-        rumor["kind"].as_u64().unwrap_or(0),
-        &rumor["tags"],
-        rumor["content"].as_str().unwrap_or_default(),
-    );
+    // The rumor is an unsigned event, so it carries an event's fields with
+    // an event's types. Reading a missing or mistyped field as a default
+    // (0, "", null) would vouch for a rumor that is not an event, and two
+    // different rumors could share the id the defaults make.
+    let (Some(created_at), Some(kind), Some(content)) = (
+        rumor["created_at"].as_u64(),
+        rumor["kind"].as_u64(),
+        rumor["content"].as_str(),
+    ) else {
+        return refuse("The rumor does not carry the fields of an event.");
+    };
+    let tags_well_formed = rumor["tags"].as_array().is_some_and(|tags| {
+        tags.iter().all(|tag| {
+            tag.as_array()
+                .is_some_and(|tag| tag.iter().all(Value::is_string))
+        })
+    });
+    if !tags_well_formed {
+        return refuse("The rumor's tags are not arrays of strings.");
+    }
+    let id = event::event_id(&sender, created_at, kind, &rumor["tags"], content);
     if rumor["id"] != hex::encode(id) {
         return refuse("The rumor's id is not the one its fields make.");
     }
@@ -237,6 +215,29 @@ mod tests {
             let at = wrapped["created_at"].as_u64().unwrap();
             assert!(at <= now && at > now - TWO_DAYS, "{at}");
         }
+    }
+
+    #[test]
+    fn a_rumor_without_the_fields_of_an_event_is_refused() {
+        let (sender, sender_key) = key(3);
+        let (recipient, recipient_key) = key(5);
+        // No kind, created_at, tags or content: the id is the one the
+        // defaults (0, 0, null, "") make, so a reader that fills missing
+        // fields in with defaults vouches for a rumor that is not an event.
+        let id = event::event_id(&sender_key, 0, 0, &Value::Null, "");
+        let rumor = json!({ "id": hex::encode(id), "pubkey": sender_key });
+        let wrapped = wrap(&rumor, &sender, &recipient_key, 1).unwrap();
+        assert!(open(&wrapped, &recipient).is_err());
+
+        // Content that is not a string is read as "" the same way, so this
+        // rumor and an empty-content one would share an id and the inbox
+        // would keep only the first of them.
+        let mut rumor = a_rumor(&sender_key);
+        let id = event::event_id(&sender_key, 1_700_000_000, 14, &json!([["p", "ab"]]), "");
+        rumor["id"] = json!(hex::encode(id));
+        rumor["content"] = json!(5);
+        let wrapped = wrap(&rumor, &sender, &recipient_key, 1).unwrap();
+        assert!(open(&wrapped, &recipient).is_err());
     }
 
     #[test]
