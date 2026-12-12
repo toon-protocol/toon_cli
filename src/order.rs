@@ -232,8 +232,11 @@ impl Orders {
         }
     }
 
-    /// The key that signed the request, if the request may be answered; the reason it may
-    /// not otherwise. Every order is decided here and nowhere else.
+    /// The key that signed the request and the signature that authorised it, if the
+    /// request may be answered; the reason it may not otherwise. Every order is decided
+    /// here and nowhere else. The signature is reserved here, so two copies of one order
+    /// cannot both be answered; [`Orders::forget`] gives it back when the order is
+    /// refused after all, since a refused order does not spend its signature.
     fn authorise(
         &self,
         method: &str,
@@ -242,7 +245,7 @@ impl Orders {
         body: &[u8],
         scope: &str,
         now: u64,
-    ) -> Result<Key, Refusal> {
+    ) -> Result<(Key, Vec<u8>), Refusal> {
         let (Some(input), Some(signature)) = (signed.input, signed.signature) else {
             return Err(Refusal::unauthorised(
                 "unsigned",
@@ -337,8 +340,17 @@ impl Orders {
                 scope: Some(scope.to_owned()),
             });
         }
-        seen.insert(bytes, params.expires);
-        Ok(key.clone())
+        seen.insert(bytes.clone(), params.expires);
+        Ok((key.clone(), bytes))
+    }
+
+    /// Give back a signature [`Orders::authorise`] reserved, for an order that was
+    /// refused after it was authorised: it may be presented again.
+    fn forget(&self, signature: &[u8]) {
+        self.seen
+            .lock()
+            .expect("the signatures seen")
+            .remove(signature);
     }
 
     fn handle(
@@ -371,24 +383,29 @@ impl Orders {
             signature: signature.as_deref(),
             digest: digest.as_deref(),
         };
-        let key = match self.authorise(method.as_str(), path, &signed, body, scope, now()) {
-            Ok(key) => key,
-            Err(refusal) => return refusal.response(),
-        };
+        let (key, signature) =
+            match self.authorise(method.as_str(), path, &signed, body, scope, now()) {
+                Ok(authorised) => authorised,
+                Err(refusal) => return refusal.response(),
+            };
         let body: Value = if body.is_empty() {
             json!({})
         } else {
             match serde_json::from_slice(body) {
                 Ok(body) => body,
                 Err(_) => {
+                    self.forget(&signature);
                     return Refusal::bad_order("usage", "An order's body is JSON.".to_owned())
-                        .response()
+                        .response();
                 }
             }
         };
         match answer(&key, Order { name, body }) {
             Ok(answer) => Json(answer).into_response(),
-            Err(refusal) => refusal.response(),
+            Err(refusal) => {
+                self.forget(&signature);
+                refusal.response()
+            }
         }
     }
 }
@@ -482,5 +499,68 @@ mod tests {
         );
         assert_eq!(params.keyid, "ab");
         assert!(parse_input("sig1=(\"@method\");created=1;expires=2;keyid=\"ab\"").is_none());
+    }
+
+    #[test]
+    fn a_refused_order_does_not_spend_its_signature() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let home = tempfile::tempdir().unwrap();
+        let signing = SigningKey::from_bytes(&[7; 32]);
+        let public = hex::encode(signing.verifying_key().to_bytes());
+        let record = json!({
+            "supervisor": null,
+            "keys": [{
+                "public_key": public,
+                "scope": ["status"],
+                "spending_limit": { "per_command": 0, "per_day": 0 },
+                "max_restarts": 0,
+                "expires": null,
+                "toon_apps": [],
+            }],
+        });
+        std::fs::write(home.path().join("agent-keys.json"), record.to_string()).unwrap();
+
+        let body = b"{}";
+        let digest = format!("sha-256=:{}:", BASE64.encode(Sha256::digest(body)));
+        let params = Params {
+            created: now(),
+            expires: now() + 3600,
+            keyid: public.clone(),
+        };
+        let signature =
+            signing.sign(signature_base("POST", "/orders/status", &digest, &params).as_bytes());
+        let mut headers = HeaderMap::new();
+        let input = format!(
+            "sig1=(\"@method\" \"@path\" \"content-digest\");created={};expires={};keyid=\"{public}\";alg=\"ed25519\"",
+            params.created, params.expires
+        );
+        headers.insert("signature-input", input.parse().unwrap());
+        headers.insert(
+            "signature",
+            format!("sig1=:{}:", BASE64.encode(signature.to_bytes()))
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("content-digest", digest.parse().unwrap());
+
+        let orders = Orders::new(home.path());
+        let uri: Uri = "/orders/status".parse().unwrap();
+        // The first answer refuses the order (a 400 it cannot carry out);
+        // docs/guide/agent-keys.md: "A refused order does not spend its
+        // signature", so the same signed order may be answered again.
+        let refused = orders.handle(&Method::POST, &uri, &headers, body, &|_, _| {
+            Err(Refusal::bad_order("usage", "not as it stands".to_owned()))
+        });
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let answered = orders.handle(&Method::POST, &uri, &headers, body, &|_, _| {
+            Ok(json!({ "ok": true }))
+        });
+        assert_eq!(answered.status(), StatusCode::OK);
+        // Once answered, the signature is spent: a third is a replay.
+        let replayed = orders.handle(&Method::POST, &uri, &headers, body, &|_, _| {
+            Ok(json!({ "ok": true }))
+        });
+        assert_eq!(replayed.status(), StatusCode::UNAUTHORIZED);
     }
 }
