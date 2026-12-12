@@ -3,7 +3,7 @@
 //! A Unix socket in the agent node's home. A client connects, writes one line of JSON
 //! naming a request, and reads one line of JSON back.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,6 +16,22 @@ use serde_json::{json, Value};
 
 /// How long either side waits on the other before it gives up on the connection.
 const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The longest line either side reads: a request names a verb and an app, a
+/// reply is one line of JSON, and neither is a megabyte. A peer that streams
+/// without a newline is cut off at the cap instead of being read into memory
+/// for as long as it can send inside the patience window.
+const LARGEST_LINE: u64 = 1024 * 1024;
+
+/// One line from `reader`, or `None` when it runs past `LARGEST_LINE` bytes
+/// (or cannot be read as UTF-8).
+fn read_line_capped(reader: impl Read) -> Option<String> {
+    let mut line = String::new();
+    let read = BufReader::new(reader.take(LARGEST_LINE + 1))
+        .read_line(&mut line)
+        .ok()?;
+    (read as u64 <= LARGEST_LINE).then_some(line)
+}
 
 /// The socket's file name in the agent node's home.
 const FILE_NAME: &str = "supervisor.sock";
@@ -68,8 +84,7 @@ pub fn ask_about(
         json!({ "request": request, "toon_app": toon_app })
     )
     .ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
+    let line = read_line_capped(stream)?;
     serde_json::from_str(&line).ok()
 }
 
@@ -106,10 +121,9 @@ pub fn serve(
         thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(PATIENCE));
             let _ = stream.set_write_timeout(Some(PATIENCE));
-            let mut line = String::new();
-            if BufReader::new(&stream).read_line(&mut line).is_err() {
+            let Some(line) = read_line_capped(&stream) else {
                 return;
-            }
+            };
             let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
             let reply = match request["request"].as_str() {
                 Some(name) => answer(name, request["toon_app"].as_str()),
@@ -119,5 +133,20 @@ pub fn serve(
             let _ = writeln!(stream, "{reply}");
             let _ = stream.shutdown(Shutdown::Both);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_past_the_cap_is_not_read_whole() {
+        assert_eq!(
+            read_line_capped(&b"{\"request\":\"status\"}\n"[..]).as_deref(),
+            Some("{\"request\":\"status\"}\n")
+        );
+        let huge = vec![b'x'; (LARGEST_LINE + 1) as usize];
+        assert_eq!(read_line_capped(&huge[..]), None);
     }
 }
