@@ -312,9 +312,16 @@ fn rpc(egress: &Egress, url: &str, method: &str, params: Value) -> Result<Value,
     }
 }
 
-/// A hex quantity or word, saturating at `u128::MAX`.
+/// A hex quantity or word, saturating at `u128::MAX`. Both callers read an RPC
+/// answer, which states its amount as `0x` and hex digits; anything else — an
+/// absent answer read as an empty string, a bare `0x`, a long run of non-hex —
+/// is no amount at all, not zero and not endless.
 fn hex_amount(text: &str) -> Option<u128> {
-    let digits = text.trim_start_matches("0x").trim_start_matches('0');
+    let digits = text.strip_prefix("0x")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digits = digits.trim_start_matches('0');
     if digits.is_empty() {
         return Some(0);
     }
@@ -695,6 +702,21 @@ mod tests {
 
     fn refusal() -> GasRefusal {
         GasRefusal::example()
+    }
+
+    #[test]
+    fn a_balance_the_chain_did_not_state_is_not_zero_or_endless() {
+        let long_non_hex = "z".repeat(33);
+        for text in ["", "0x", "10", "0x0x10", &long_non_hex, &format!("0x{long_non_hex}")] {
+            assert_eq!(hex_amount(text), None, "{text}");
+        }
+        assert_eq!(hex_amount("0x0"), Some(0));
+        assert_eq!(hex_amount(&format!("0x{}", "0".repeat(64))), Some(0));
+        assert_eq!(hex_amount("0xde0b6b3a7640000"), Some(1_000_000_000_000_000_000));
+        assert_eq!(
+            hex_amount(&format!("0x{}", "f".repeat(64))),
+            Some(u128::MAX)
+        );
     }
 
     #[test]
