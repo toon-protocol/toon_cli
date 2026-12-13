@@ -39,7 +39,18 @@ impl RelayUrl {
                 let (host, after) = bracketed
                     .split_once(']')
                     .ok_or_else(|| format!("{relay} has no valid host."))?;
-                (host, after.strip_prefix(':'))
+                // What follows the bracket is the port, or nothing: anything else is
+                // not part of the authority this URL names, and ignoring it would
+                // dial the default port of a relay the URL did not state.
+                let port = match after {
+                    "" => None,
+                    _ => Some(
+                        after
+                            .strip_prefix(':')
+                            .ok_or_else(|| format!("{relay} has no valid host."))?,
+                    ),
+                };
+                (host, port)
             }
             None => match authority.rsplit_once(':') {
                 Some((host, port)) => (host, Some(port)),
@@ -119,6 +130,22 @@ mod tests {
             RelayUrl::parse("ws://relay.example:81/a:b"),
             at(false, "relay.example", 81)
         );
+    }
+
+    #[test]
+    fn what_follows_a_bracketed_host_is_a_port_or_nothing() {
+        for relay in [
+            "ws://[::1]junk",
+            "ws://[::1] :7100",
+            "wss://[::1]x/path",
+            "ws://[::1]7100",
+        ] {
+            assert!(RelayUrl::parse(relay).is_err(), "{relay}");
+            assert!(http_form(relay).is_err(), "{relay}");
+        }
+        // The stated forms stay fine.
+        assert_eq!(RelayUrl::parse("ws://[::1]"), at(false, "::1", 80));
+        assert_eq!(RelayUrl::parse("ws://[::1]:7100"), at(false, "::1", 7100));
     }
 
     #[test]
