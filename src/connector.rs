@@ -39,12 +39,24 @@ impl Startup {
         }
     }
 
-    /// What the connector said, or `None` if it died without saying anything.
+    /// What the connector said, or `None` if it died without saying anything. A line
+    /// that says both, or names no socket it could be listening on, or refuses without
+    /// a reason, said nothing the supervisor can act on: it is read as a connector
+    /// that died without saying why, so the supervisor reports the log instead of
+    /// recording an empty address as started.
     pub fn heard(line: &str) -> Option<Self> {
         let said: Value = serde_json::from_str(line).ok()?;
         match (said["listening"].as_str(), said["refused"].as_str()) {
-            (Some(address), _) => Some(Startup::Listening(address.to_string())),
-            (_, Some(why)) => Some(Startup::Refused(why.to_string())),
+            (Some(address), None)
+                if address
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|socket| socket.port() != 0) =>
+            {
+                Some(Startup::Listening(address.to_string()))
+            }
+            (None, Some(why)) if !why.trim().is_empty() => {
+                Some(Startup::Refused(why.to_string()))
+            }
             _ => None,
         }
     }
@@ -117,4 +129,38 @@ fn exit_when_the_supervisor_is_gone() {
         while matches!(stdin.read(&mut ignored), Ok(read) if read > 0) {}
         process::exit(0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Startup;
+
+    #[test]
+    fn a_startup_line_says_one_thing_the_supervisor_can_act_on() {
+        assert!(matches!(
+            Startup::heard(r#"{"listening":"127.0.0.1:3200"}"#),
+            Some(Startup::Listening(address)) if address == "127.0.0.1:3200"
+        ));
+        assert!(matches!(
+            Startup::heard(r#"{"listening":"[::1]:3200"}"#),
+            Some(Startup::Listening(_))
+        ));
+        assert!(matches!(
+            Startup::heard(r#"{"refused":"bad config"}"#),
+            Some(Startup::Refused(why)) if why == "bad config"
+        ));
+        for line in [
+            r#"{"listening":""}"#,
+            r#"{"listening":"  "}"#,
+            r#"{"listening":"not-an-address"}"#,
+            r#"{"listening":"127.0.0.1:0"}"#,
+            r#"{"listening":"127.0.0.1:3200","refused":"bad config"}"#,
+            r#"{"refused":""}"#,
+            r#"{"refused":"  "}"#,
+            "{}",
+            "not json",
+        ] {
+            assert!(Startup::heard(line).is_none(), "{line}");
+        }
+    }
 }
