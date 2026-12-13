@@ -64,39 +64,74 @@ fn home_line(home: &Path) -> String {
     }
 }
 
-/// The inverse of `home_line`, for the value of an `Environment=` line.
-fn unquoted(value: &str) -> String {
-    let Some(inner) = value
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    else {
-        return value.to_string();
-    };
-    let mut out = String::new();
-    let mut chars = inner.chars().peekable();
-    while let Some(c) = chars.next() {
-        let escaped = matches!(
-            (c, chars.peek()),
-            ('\\', Some('\\')) | ('\\', Some('"')) | ('%', Some('%'))
-        );
-        if escaped {
-            out.push(chars.next().unwrap_or(c));
-        } else {
-            out.push(c);
+/// The assignments of an `Environment=` value, as systemd reads them: several may share
+/// one line, each bare or quoted, with `%%` a literal `%`.
+fn assignments(value: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut chars = value.chars().peekable();
+    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        chars.next();
+    }
+    while chars.peek().is_some() {
+        let mut assignment = String::new();
+        while let Some(c) = chars.peek().copied() {
+            if c.is_whitespace() {
+                break;
+            }
+            chars.next();
+            match c {
+                '"' | '\'' => {
+                    while let Some(quoted) = chars.next() {
+                        if quoted == c {
+                            break;
+                        }
+                        if quoted == '\\'
+                            && chars.peek().is_some_and(|next| matches!(next, '\\' | '"' | '\''))
+                        {
+                            assignment.push(chars.next().unwrap_or(quoted));
+                        } else if quoted == '%' && chars.peek() == Some(&'%') {
+                            chars.next();
+                            assignment.push('%');
+                        } else {
+                            assignment.push(quoted);
+                        }
+                    }
+                }
+                '%' if chars.peek() == Some(&'%') => {
+                    chars.next();
+                    assignment.push('%');
+                }
+                _ => assignment.push(c),
+            }
+        }
+        found.push(assignment);
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
         }
     }
-    out
+    found
 }
 
-/// The home a unit's text records, or `None` for a unit that records none.
+/// The home a unit's text records, or `None` for a unit that records none. systemd
+/// applies every `Environment=` line in order: a later `HOME=` replaces an earlier one,
+/// and an empty `Environment=` resets the list, so what is read is the last word.
 fn recorded_home(unit: &str) -> Option<PathBuf> {
-    unit.lines()
-        .filter_map(|line| line.strip_prefix("Environment="))
-        .find_map(|value| {
-            unquoted(value.trim())
-                .strip_prefix("HOME=")
-                .map(PathBuf::from)
-        })
+    let mut home = None;
+    for line in unit.lines() {
+        let Some(value) = line.trim().strip_prefix("Environment=") else {
+            continue;
+        };
+        if value.trim().is_empty() {
+            home = None;
+            continue;
+        }
+        for assignment in assignments(value) {
+            if let Some(recorded) = assignment.strip_prefix("HOME=") {
+                home = Some(PathBuf::from(recorded));
+            }
+        }
+    }
+    home
 }
 
 /// The login home of the user running this process, from the passwd entry and not from
@@ -337,6 +372,29 @@ mod tests {
         assert_eq!(
             other_owner(legacy, Path::new("/tmp/scratch"), || None),
             None
+        );
+    }
+
+    #[test]
+    fn the_last_environment_word_is_the_home_systemd_runs_with() {
+        // Several assignments may share one line.
+        assert_eq!(
+            recorded_home("Environment=FOO=bar HOME=/home/a\n"),
+            Some(PathBuf::from("/home/a"))
+        );
+        assert_eq!(
+            recorded_home("Environment=\"FOO=a b\" \"HOME=/home/a\"\n"),
+            Some(PathBuf::from("/home/a"))
+        );
+        // A later HOME= replaces an earlier one, and an empty Environment= resets.
+        assert_eq!(
+            recorded_home("Environment=HOME=/home/a\nEnvironment=HOME=/home/b\n"),
+            Some(PathBuf::from("/home/b"))
+        );
+        assert_eq!(recorded_home("Environment=HOME=/home/a\nEnvironment=\n"), None);
+        assert_eq!(
+            recorded_home("Environment=HOME=/home/a\nEnvironment=\nEnvironment=HOME=/home/b\n"),
+            Some(PathBuf::from("/home/b"))
         );
     }
 
