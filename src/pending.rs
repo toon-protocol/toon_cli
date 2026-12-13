@@ -70,9 +70,18 @@ impl Entry {
 
     fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
-            app: value["app"].as_str()?.to_owned(),
-            key: value["key"].as_str()?.to_owned(),
-            ask: value["ask"].clone(),
+            // The writer records a named app, the key that asked, and the ask as the
+            // order carried it: an object. An entry without those is not a pending
+            // app the operator can be shown or approve, it is a corrupt record.
+            app: value["app"]
+                .as_str()
+                .filter(|app| !app.trim().is_empty())?
+                .to_owned(),
+            key: value["key"]
+                .as_str()
+                .filter(|key| !key.trim().is_empty())?
+                .to_owned(),
+            ask: Value::Object(value["ask"].as_object()?.clone()),
             refused: match value["refused"].as_bool()? {
                 true => Some(value["reason"].as_str().unwrap_or_default().to_owned()),
                 false => None,
@@ -377,4 +386,31 @@ pub fn drop_key(home: &Path, key: &str) -> Result<(), Error> {
         }
         save(home, &entries)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_without_an_ask_is_not_a_pending_app() {
+        let entry = |ask: Value| {
+            json!({"app": "blog", "key": "npub1example", "ask": ask, "refused": false, "reason": null})
+        };
+        assert!(Entry::from_json(&entry(json!({"to": "g.example.blog"}))).is_some());
+        // No ask, or an ask that is not the object the order carried, names nothing
+        // the operator was shown: the record is corrupt, not "an app behind ?".
+        assert!(Entry::from_json(&json!({"app": "blog", "key": "k", "refused": false})).is_none());
+        for ask in [Value::Null, json!("blog"), json!(["blog"]), json!(42)] {
+            assert!(Entry::from_json(&entry(ask)).is_none());
+        }
+        for app in ["", "  "] {
+            let mut blank = entry(json!({}));
+            blank["app"] = json!(app);
+            assert!(Entry::from_json(&blank).is_none());
+            let mut blank = entry(json!({}));
+            blank["key"] = json!(app);
+            assert!(Entry::from_json(&blank).is_none());
+        }
+    }
 }
