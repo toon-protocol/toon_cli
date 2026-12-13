@@ -281,6 +281,7 @@ pub fn listen(
     }
 
     let mut stored = reading.live_only;
+    let mut live = false;
 
     let ended = loop {
         if stop.load(Ordering::SeqCst) {
@@ -296,8 +297,12 @@ pub fn listen(
         };
         match (frame.first().and_then(Value::as_str), frame.get(1)) {
             (Some("EOSE"), Some(id)) if id == SUBSCRIPTION => {
-                stored = false;
-                on_live();
+                // One subscription goes live once: a relay that sends EOSE again has
+                // not stored a second batch, so `on_live` is not called again.
+                if goes_live(&mut live) {
+                    stored = false;
+                    on_live();
+                }
             }
             (Some("EVENT"), Some(id)) if id == SUBSCRIPTION => {
                 if stored {
@@ -323,6 +328,11 @@ pub fn listen(
     };
     let _ = socket.close(None);
     ended
+}
+
+/// Whether this `EOSE` is the one that takes the feed live, recording that it has.
+fn goes_live(live: &mut bool) -> bool {
+    !std::mem::replace(live, true)
 }
 
 /// Read the live feed of the agent node's own `relay` with `filter` and call `on_event` for
@@ -403,4 +413,18 @@ pub fn read_own(
     };
     let _ = socket.close(None);
     ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::goes_live;
+
+    #[test]
+    fn a_feed_goes_live_at_its_first_eose_and_not_again() {
+        let mut live = false;
+
+        assert!(goes_live(&mut live), "the first EOSE takes it live");
+        assert!(!goes_live(&mut live), "a second EOSE does not");
+        assert!(!goes_live(&mut live), "nor a third");
+    }
 }
