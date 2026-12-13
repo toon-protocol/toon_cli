@@ -89,12 +89,17 @@ pub fn day_of(unix_seconds: u64) -> u64 {
 }
 
 impl Ledger {
-    /// What `day` has spent: nothing, if the ledger is of an earlier day.
+    /// What `day` has spent: nothing, if the ledger is of an earlier day. A ledger of a
+    /// later day (the clock moved back, or the file was carried from a machine ahead)
+    /// keeps its spending: resetting it would hand the whole day's limit out again.
     fn on(self, day: u64) -> Ledger {
-        if self.day == day {
-            self
-        } else {
+        if self.day < day {
             Ledger { day, spent: 0 }
+        } else {
+            Ledger {
+                day,
+                spent: self.spent,
+            }
         }
     }
 
@@ -598,6 +603,25 @@ mod tests {
         assert_eq!(
             ledger.charge(&LIMITS, 6, 100).unwrap(),
             Ledger { day: 6, spent: 100 }
+        );
+    }
+
+    #[test]
+    fn a_ledger_from_a_later_day_does_not_hand_the_limit_out_again() {
+        // The clock moved back a day after 200 of the 250 was spent: what is left is
+        // still 50, not the whole limit.
+        let ledger = Ledger { day: 6, spent: 200 };
+        assert_eq!(ledger.remaining(&LIMITS, 5), 50);
+        assert_eq!(
+            ledger.charge(&LIMITS, 5, 51),
+            Err(Refusal::PerDay {
+                limit: 250,
+                remaining: 50
+            })
+        );
+        assert_eq!(
+            ledger.charge(&LIMITS, 5, 50).unwrap(),
+            Ledger { day: 5, spent: 250 }
         );
     }
 
