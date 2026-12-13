@@ -138,6 +138,24 @@ fn listing_of(event: &Value, name: &str) -> Option<Listing> {
     })
 }
 
+/// Whether the newest Listing event at the coordinate is the empty one its author
+/// withdrew it with. An empty Listing states no `version`, so choosing by version alone
+/// would always prefer an older versioned Listing and the withdrawal would never take
+/// effect while one is on a relay; the withdrawal is read by time instead, so a Listing
+/// published again after it is for sale again.
+fn withdrawn_by_emptiness(candidates: &[Value]) -> bool {
+    let Some(latest) = candidates
+        .iter()
+        .filter_map(|event| event["created_at"].as_u64())
+        .max()
+    else {
+        return false;
+    };
+    candidates.iter().any(|event| {
+        event["created_at"].as_u64() == Some(latest) && event["content"].as_str() == Some("")
+    })
+}
+
 /// Read the Listing at `coordinate` and its author's Profile from `relays`: the newest
 /// version of the Listing, refused when withdrawn, and the newest Profile.
 pub fn resolve(
@@ -180,11 +198,15 @@ pub fn resolve(
             ),
         ));
     }
-    let newest = listings
+    let candidates: Vec<Value> = listings
         .into_iter()
         .filter(|event| {
             authentic(event, LISTING_KIND, author) && tag_value(event, "d") == Some(name)
         })
+        .collect();
+    let emptied = withdrawn_by_emptiness(&candidates);
+    let newest = candidates
+        .into_iter()
         .max_by_key(|event| {
             (
                 content(event).and_then(|content| content["version"].as_u64()),
@@ -206,7 +228,7 @@ pub fn resolve(
         authentic(event, 5, author) && event["created_at"].as_u64().unwrap_or(0) >= created
     });
     let listing = listing_of(&newest, name);
-    if deleted || content(&newest).is_none() {
+    if deleted || emptied || content(&newest).is_none() {
         return Err(not_found(
             ErrorCode::ListingWithdrawn,
             format!(
@@ -255,5 +277,17 @@ mod tests {
         assert!(parse_coordinate(&format!("30433:{author}:x")).is_err());
         assert!(parse_coordinate(&format!("30432:{}:x", "AB".repeat(32))).is_err());
         assert!(parse_coordinate("basic").is_err());
+    }
+
+    #[test]
+    fn an_empty_listing_newer_than_the_versioned_one_withdraws_it() {
+        let versioned = json!({ "created_at": 100, "content": "{\"version\":3,\"price\":1}" });
+        let emptied = json!({ "created_at": 200, "content": "" });
+        assert!(withdrawn_by_emptiness(&[versioned.clone(), emptied.clone()]));
+        // Published again after the withdrawal, it is for sale again.
+        let republished = json!({ "created_at": 300, "content": "{\"version\":4,\"price\":1}" });
+        assert!(!withdrawn_by_emptiness(&[emptied, republished]));
+        assert!(!withdrawn_by_emptiness(&[versioned]));
+        assert!(!withdrawn_by_emptiness(&[]));
     }
 }
