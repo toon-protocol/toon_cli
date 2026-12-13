@@ -207,6 +207,17 @@ fn chain_unit(app: &node::ToonApp, chain: &str) -> Result<node::Unit, String> {
     }
 }
 
+/// An amount in base units as a number is written: digits with no leading zeros, so two
+/// spellings of one amount compare equal and an acknowledgement states the amount, not
+/// the paste. `None` is not an amount at all.
+fn canonical_amount(text: &str) -> Option<&str> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = text.trim_start_matches('0');
+    Some(if trimmed.is_empty() { "0" } else { trimmed })
+}
+
 /// Take a tip that the connector delivered: queue its acknowledgement, or say why not. The
 /// `Ok` says what was done, for the supervisor's log.
 pub fn receive(home: &Path, arrived: &Arrived, body: &[u8]) -> Result<String, String> {
@@ -234,19 +245,26 @@ pub fn receive(home: &Path, arrived: &Arrived, body: &[u8]) -> Result<String, St
         return Err("the tip receipt is not for this agent identity alone".into());
     }
     let amount = arrived.amount.ok_or("the tip came with no X-TOON-Amount")?;
-    if amount.is_empty() || !amount.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("X-TOON-Amount is not a number: {amount}"));
-    }
+    let amount = canonical_amount(amount)
+        .ok_or_else(|| format!("X-TOON-Amount is not a number: {amount}"))?;
     let chain = arrived.chain.ok_or("the tip came with no X-TOON-Chain")?;
     let unit = chain_unit(app, chain)?;
     let stated = tags(&receipt, "amount")
         .next()
         .filter(|tag| tag.len() >= 4)
         .ok_or("the tip receipt states no amount, code and scale")?;
-    let (code, scale) = (stated[2].as_str(), stated[3].as_str());
-    if code != Some(unit.code.as_str()) || scale != Some(unit.decimals.to_string().as_str()) {
+    let (stated_amount, code, scale) = (
+        stated[1].as_str(),
+        stated[2].as_str(),
+        stated[3].as_str(),
+    );
+    if stated_amount.and_then(canonical_amount) != Some(amount)
+        || code != Some(unit.code.as_str())
+        || scale != Some(unit.decimals.to_string().as_str())
+    {
         return Err(format!(
-            "the tip receipt states {} {} but {chain} is {} {}",
+            "the tip receipt states {} {} at scale {} but {amount} arrived on {chain} as {} {}",
+            stated_amount.unwrap_or("no amount"),
             code.unwrap_or("no code"),
             scale.unwrap_or("no scale"),
             unit.code,
@@ -516,5 +534,23 @@ fn listen(home: &Path, listener: &mut Option<Listener>) {
             Ok(bound) => *listener = Some(bound),
             Err(error) => eprintln!("The tip route's port {port} could not be bound: {error}."),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_amount;
+
+    #[test]
+    fn an_amount_is_compared_as_a_number_not_as_pasted() {
+        assert_eq!(canonical_amount("100"), Some("100"));
+        assert_eq!(canonical_amount("00100"), Some("100"));
+        assert_eq!(canonical_amount("000"), Some("0"));
+        assert_eq!(canonical_amount(""), None);
+        assert_eq!(canonical_amount("10.0"), None);
+        assert_eq!(canonical_amount("-1"), None);
+        // The receipt's word and what arrived agree only as numbers.
+        assert_eq!(canonical_amount("00100"), canonical_amount("100"));
+        assert_ne!(canonical_amount("999999"), canonical_amount("100"));
     }
 }
