@@ -84,16 +84,46 @@ fn write_state_key(home: &Path, toon_app: &node::ToonApp) -> Result<String, Erro
     Ok(public)
 }
 
+/// The config as it is before a check writes over it: its bytes, or `None` if there is
+/// none yet. A config that is there but cannot be read is an error, not an absent one:
+/// reading it as absent would let the check replace it and the restore delete it.
+fn kept_config(file: &Path) -> Result<Option<Vec<u8>>, Error> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed(
+            ErrorCode::Io,
+            format!("{}: {error}.", file.display()),
+        )),
+    }
+}
+
+/// Put the config back as `kept_config` found it: the bytes it held, or no file at all
+/// if there was none. Leaving the checked config behind when there was none would start
+/// the connector as a zk edge the state never recorded -- pointing at a state key the
+/// refused change took away again.
+fn restore_config(file: &Path, kept: Option<Vec<u8>>) -> Result<(), Error> {
+    match kept {
+        Some(bytes) => node::write(file, &bytes, 0o600),
+        None => match std::fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(failed(
+                ErrorCode::Io,
+                format!("{}: {error}.", file.display()),
+            )),
+        },
+    }
+}
+
 /// Check `changed` with the connector's own validation, before anything restarts. A refusal is
 /// a setting the connector will not take. Checking writes the config, so the file is put back
 /// as it was either way: nothing is changed until the change is applied.
 fn check(home: &Path, changed: &State, toon_app: &node::ToonApp) -> Result<(), Error> {
     let file = node::ConnectorFiles::of(home, toon_app.connector).config;
-    let kept = std::fs::read(&file).ok();
+    let kept = kept_config(&file)?;
     let checked = apps::check(home, changed, &toon_app.name);
-    if let Some(bytes) = kept {
-        node::write(&file, &bytes, 0o600)?;
-    }
+    restore_config(&file, kept)?;
     checked.map_err(|error| match error.code {
         ErrorCode::ConnectorFailed => failed(
             ErrorCode::ZkEdgeInvalid,
@@ -241,6 +271,29 @@ fn disable(home: &Path, app: Option<&str>, yes: bool) -> Result<Report, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checked_config_is_put_back_as_it_was_found() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("connector.toml");
+
+        // No config yet: the one the check wrote does not stay behind.
+        assert_eq!(kept_config(&file).unwrap(), None);
+        std::fs::write(&file, "checked").unwrap();
+        restore_config(&file, None).unwrap();
+        assert!(!file.exists());
+
+        // A config that was there comes back byte for byte.
+        std::fs::write(&file, "kept").unwrap();
+        let kept = kept_config(&file).unwrap();
+        std::fs::write(&file, "checked").unwrap();
+        restore_config(&file, kept).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+
+        // Restoring an absent config that the check never wrote is not an error.
+        std::fs::remove_file(&file).unwrap();
+        restore_config(&file, None).unwrap();
+    }
 
     #[test]
     fn the_state_key_is_a_mina_key_and_the_same_secret_makes_the_same_one() {
