@@ -423,12 +423,24 @@ fn subject_tags(what: &[String]) -> Result<Vec<Value>, Error> {
             }
             let mut parts = subject.splitn(3, ':');
             match (parts.next(), parts.next(), parts.next()) {
-                (Some(kind), Some(pubkey), Some(_))
+                (Some(kind), Some(pubkey), Some(d))
                     if !kind.is_empty()
                         && kind.bytes().all(|byte| byte.is_ascii_digit())
                         && is_hex_key(pubkey) =>
                 {
-                    Ok(json!(["a", subject]))
+                    // An `a` tag is matched as written, and the address it names is
+                    // written with the kind as a number and the pubkey in lowercase
+                    // hex, as the `e` tag above and `recipient_key` write a key: a
+                    // subject pasted with leading zeros or an upper-case pubkey is
+                    // the same address, so it is recorded as that address, not as a
+                    // string no `#a` filter for it will match. The `d` is the
+                    // author's own word and keeps its case.
+                    let kind = kind.trim_start_matches('0');
+                    let kind = if kind.is_empty() { "0" } else { kind };
+                    Ok(json!([
+                        "a",
+                        format!("{kind}:{}:{d}", pubkey.to_ascii_lowercase())
+                    ]))
                 }
                 _ => Err(usage(format!(
                     "--for {subject} is neither an event id (64 hex characters) nor an address \
@@ -1122,6 +1134,10 @@ mod tests {
         assert_eq!(tags[0], json!(["e", HEX]));
         assert_eq!(tags[1], json!(["a", address]));
         assert_eq!(tags[2][0], "a");
+        // The same address pasted with leading zeros and an upper-case pubkey is
+        // recorded as the address, and the `d` keeps its case.
+        let pasted = subject_tags(&[format!("030023:{}:Note", HEX.to_uppercase())]).unwrap();
+        assert_eq!(pasted[0], json!(["a", format!("30023:{HEX}:Note")]));
         for bad in ["note1abc", "x:y:z", &format!("30023:{HEX}"), "ab"] {
             assert!(subject_tags(&[bad.to_owned()]).is_err(), "{bad}");
         }
