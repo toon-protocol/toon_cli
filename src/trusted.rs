@@ -78,10 +78,85 @@ fn plain(repository: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
+/// Whether the port, tag and digest `image` carries, if any, are ones a registry
+/// names. `repository` strips a tag or digest to match by repository alone, so
+/// without this an image whose suffix names nothing — `echo:`, `echo@`,
+/// `echo@sha256:`, a tag with a second colon or a path in it — matches the list
+/// exactly as the well-formed image does, and is added at once as trusted even
+/// though no registry would pull it under that name. A colon belongs only to
+/// the registry's port in the first segment and to the tag in the last.
+fn well_formed(image: &str) -> bool {
+    let (name, digest) = match image.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (image, None),
+    };
+    if let Some(digest) = digest {
+        let Some((algorithm, hex)) = digest.split_once(':') else {
+            return false;
+        };
+        let algorithm = !algorithm.is_empty()
+            && algorithm.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '.' | '_' | '-')
+            });
+        let hex = !hex.is_empty()
+            && hex
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+        if !algorithm || !hex {
+            return false;
+        }
+    }
+    let segments: Vec<&str> = name.split('/').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        if index == 0 && segments.len() > 1 {
+            // The registry, with the port it is reached on if it names one.
+            let port = match segment.strip_prefix('[') {
+                Some(rest) => match rest.split_once(']') {
+                    Some((_, "")) => None,
+                    Some((_, rest)) => match rest.strip_prefix(':') {
+                        Some(port) => Some(port),
+                        None => return false,
+                    },
+                    None => return false,
+                },
+                None => match segment.split_once(':') {
+                    Some((host, port)) if !host.is_empty() => Some(port),
+                    Some(_) => return false,
+                    None => None,
+                },
+            };
+            if let Some(port) = port {
+                if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                    return false;
+                }
+            }
+        } else if index == segments.len() - 1 {
+            if let Some((_, tag)) = segment.split_once(':') {
+                let tag = !tag.is_empty()
+                    && tag.len() <= 128
+                    && tag
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && tag
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+                if !tag {
+                    return false;
+                }
+            }
+        } else if segment.contains(':') {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether the list in `text` trusts `image`.
 fn trusts(text: &str, image: &str) -> bool {
     let repository = repository(image);
     plain(repository)
+        && well_formed(image)
         && text
             .lines()
             .map(str::trim)
@@ -176,6 +251,34 @@ mod tests {
             "echo",
         ] {
             assert!(!trusts(list, image), "{image}");
+        }
+    }
+
+    #[test]
+    fn a_tag_or_digest_that_names_nothing_trusts_nothing() {
+        let list = "ghcr.io/toon-protocol/*\nexample.com:5000/team/*\n";
+        for image in [
+            "ghcr.io/toon-protocol/echo:",
+            "ghcr.io/toon-protocol/echo@",
+            "ghcr.io/toon-protocol/echo@sha256:",
+            "ghcr.io/toon-protocol/echo@:abcd",
+            "ghcr.io/toon-protocol/echo@sha256:xyz",
+            "ghcr.io/toon-protocol/echo@sha256:abcd/extra",
+            "ghcr.io/toon-protocol/echo:1:2",
+            "ghcr.io/toon-protocol/echo:1/extra",
+            "ghcr.io/toon-protocol/echo:-1",
+            "ghcr.io/toon-protocol/echo:.1",
+        ] {
+            assert!(!trusts(list, image), "{image}");
+        }
+        for image in [
+            "ghcr.io/toon-protocol/echo",
+            "ghcr.io/toon-protocol/echo:1.2-rc_1",
+            "ghcr.io/toon-protocol/echo@sha256:abcd",
+            "ghcr.io/toon-protocol/echo:1@sha256:abcd",
+            "example.com:5000/team/app:3",
+        ] {
+            assert!(trusts(list, image), "{image}");
         }
     }
 
