@@ -30,11 +30,15 @@ const TRIES: usize = 64;
 /// Where Linux says which ports it hands out by itself.
 const EPHEMERAL_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
 
-/// The range in `text`, which is `ip_local_port_range`: the first and the last port.
+/// The range in `text`, which is `ip_local_port_range`: the first and the last port,
+/// and nothing else. A first port after the last, or no first port at all, names
+/// no range the system hands out.
 fn parse(text: &str) -> Option<RangeInclusive<u16>> {
     let mut bounds = text.split_whitespace().map(str::parse::<u16>);
     match (bounds.next()?, bounds.next()?) {
-        (Ok(first), Ok(last)) => Some(first..=last),
+        (Ok(first), Ok(last)) if first != 0 && first <= last && bounds.next().is_none() => {
+            Some(first..=last)
+        }
         _ => None,
     }
 }
@@ -143,6 +147,14 @@ mod tests {
         assert_eq!(parse(""), None);
         assert_eq!(parse("32768"), None);
         assert_eq!(parse("low high"), None);
+        // A range read backwards, one starting at no port, or one with a word
+        // after it is not the range it appears to state: `below` and `above`
+        // of it would hand back ports inside the system's own range, so it is
+        // not read at all and the safe default stands instead.
+        assert_eq!(parse("60999 32768"), None);
+        assert_eq!(parse("0 60999"), None);
+        assert_eq!(parse("0 0"), None);
+        assert_eq!(parse("32768 60999 extra"), None);
     }
 
     #[test]
