@@ -116,7 +116,25 @@ fn image(text: &str) -> Result<String, Error> {
 
 fn url(text: &str) -> Result<String, Error> {
     let rest = text.strip_prefix("https://").unwrap_or_default();
-    if rest.is_empty() || rest.starts_with('/') || text.chars().any(char::is_whitespace) {
+    // The authority, up to the path, query or fragment, names the host people
+    // open: `https://?x`, `https://:443` and `https://user@` name none, and a
+    // port that is not a port number names no place on the host it follows.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((host, "")) => (host, None),
+            Some((host, after)) => (host, Some(after.strip_prefix(':').unwrap_or(""))),
+            None => ("", None),
+        }
+    } else {
+        match host_port.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
+        }
+    };
+    let port_names_a_place = port.map_or(true, |port| port.parse::<u16>().is_ok());
+    if host.is_empty() || !port_names_a_place || text.chars().any(char::is_whitespace) {
         Err(refused(format!(
             "--url {text:?} is not an https URL: the `r` tag is where people open the workload."
         )))
@@ -941,6 +959,24 @@ mod tests {
         assert!(refuse(&|i| i.expiration = Some(NOW - 1)).contains("past"));
         assert!(refuse(&|i| i.expires_at = NOW - 1).contains("past"));
         assert!(refuse(&|i| i.url = Some("http://x.example")).contains("https"));
+        for address in [
+            "https://?x=1",
+            "https://#top",
+            "https://:443",
+            "https://user@",
+            "https://user@:443/path",
+            "https://host:/path",
+            "https://host:abc",
+            "https://host:99999",
+            "https://[]",
+            "https://[::1",
+            "https://[::1]extra",
+        ] {
+            assert!(
+                refuse(&|i| i.url = Some(address)).contains("https"),
+                "{address} names no host to open"
+            );
+        }
         assert!(refuse(&|i| i.workload = "abc").contains("--workload"));
         assert!(refuse(&|i| i.image = Some("abc")).contains("--image"));
         assert!(refuse(&|i| i.commit = "abc").contains("--commit"));
@@ -953,6 +989,23 @@ mod tests {
     fn a_standby_may_not_repeat_the_primary_so_there_is_one_primary() {
         let standby = [P1.to_owned()];
         assert!(build(NOW, &inputs(&standby)).is_err());
+    }
+
+    #[test]
+    fn a_url_that_names_a_host_is_kept_as_given() {
+        for address in [
+            "https://abc.gw.example.com",
+            "https://host:8443/path?b=1",
+            "https://user:pass@host.example/x",
+            "https://[::1]:8443/x",
+            "https://host#top",
+        ] {
+            let standby = [];
+            let mut given = inputs(&standby);
+            given.url = Some(address);
+            let (tags, _) = build(NOW, &given).unwrap();
+            assert!(tags.contains(&tag("r", &[address])), "{address}");
+        }
     }
 
     #[test]
